@@ -606,3 +606,49 @@ from the refreshed ID tokens.
   both the login gate and the application policy check.
 
 Still to run on CT117 and the phone (T5/T6): B1 on the device, B7 (D8), B8 and B9.
+
+## Native sign-in spike harness (2026-11-29)
+
+Animus spec and plan `docs/specs|plans/2026-11-29-alkion-native-signin.md`, task T1.
+`native/` adds a standalone entry point to the isolated harness above. It does not change the blueprint, the
+rollback, the drift check, the edge or anything under `redesign/`. The 2026-11-24 table
+above stays the historical record and is not re-pinned; `native/test_native_harness.py`
+checks that the `redesign/` files still have those hashes.
+
+- `native/run.sh up|install|apply|seed|drift|down` calls `redesign/run.sh` unchanged;
+  `down` also deletes the native accounts file.
+  - `seed-native users|sessions` creates fresh synthetic `nat-*` accounts through the same
+    `ak shell` path (`seed_native.py`, passed as code), with secrets only in
+    `$T4_STATE/native-users.json` (0600).
+  - `native SET...` runs `native.py` in a throwaway container on the same `--internal`
+    network with the actor's flags and read-only mounts.
+  - `campaign` is the recorded T1 sequence.
+  - `probe` is reserved for T4 (the Dart probe) and exits 2.
+- `native.py` mimics Alkion's native sequence (spec decision 1):
+  - discovery;
+  - a fresh jar per ceremony;
+  - authorize, with the slug derived from its `Location` in the spec's check order;
+  - one executor URL built with an explicit `quote_plus` encoder and the same `query` on every request;
+  - the callback taken from the second authorize `Location`, never fetched;
+  - a token POST with no Cookie.
+
+  It records structure only: components and fields, cookie names and attribute shapes,
+  CSRF, each step's status and `Location` shape, the executor byte match, screens and
+  ceremonies. It also records a request trace of method, path, query keys, header names
+  and body keys. Passwords, codes, verifiers, cookie values and tokens never leave the
+  container; the callback `code` and Set-Cookie values are masked before capture.
+- `redact.py` is the allow-list redactor and the mandatory gate (spec decision 10):
+  - fixed strings;
+  - UUIDs, dashed or 32 hex digits;
+  - the raw `device_uid`, `application_pre` and `X-authentik-id` values, which must be placeholders.
+
+  It also checks that the executor byte relation still holds in the redacted output.
+  Raw captures, records, redacted captures, gate results and `SHA256SUMS` go to
+  `$NATIVE_OUT` (default `$T4_STATE/native-results`), in 0700 directories with 0600 files.
+  Only redacted captures are fixture candidates.
+
+```sh
+T4_STATE=<new private 0700 dir> qualification/p1/native/run.sh campaign
+T4_STATE=<same dir> qualification/p1/native/run.sh down
+python3 -m pytest -q -p no:cacheprovider qualification/p1/native/test_native_harness.py
+```
