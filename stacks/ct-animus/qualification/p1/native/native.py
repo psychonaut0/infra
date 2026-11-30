@@ -924,7 +924,7 @@ SETS = {
     # the server's HTML denial, which the client maps to refused.
     "second-authorize-mutated-state": lambda: run_set(
         "second-authorize-mutated-state", "nat-mutated", [RIGHT_CREDENTIALS, RIGHT_CODE],
-        second_authorize_extra={"state": "mutated-state"}, harness=AFTER),
+        second_authorize_extra={"state": secrets.token_urlsafe(16)}, harness=AFTER),
     "second-authorize-mutated-challenge": lambda: run_set(
         "second-authorize-mutated-challenge", "nat-mutated-b", [RIGHT_CREDENTIALS, RIGHT_CODE],
         second_authorize_extra={"code_challenge": pkce()[1]}, harness=AFTER),
