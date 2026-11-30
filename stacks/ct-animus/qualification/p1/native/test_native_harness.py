@@ -156,7 +156,8 @@ class IsolationTests(unittest.TestCase):
         self.assertIn('if docker volume inspect "$volume" >/dev/null 2>&1; then left=$((left + 1)); fi', down)
         self.assertLess(down.index('docker rm -f -v "${ids[@]}"'), down.index('"$REDESIGN" down'))
         native_fn = re.search(r"\nnative\(\) \{\n(.*?)\n\}\n", self.script, re.S).group(1)
-        self.assertIn("""trap 'rm -f "$tmp"' EXIT""", native_fn)
+        self.assertIn("""trap 'rm -f "${native_tmp:-}"' EXIT""", native_fn)
+        self.assertNotIn("local tmp", native_fn)  # the trap runs after the function returned
         self.assertLess(native_fn.index("trap"), native_fn.index("docker run"))
         self.assertIn("trap 'for pid in", campaign)
 

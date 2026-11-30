@@ -66,16 +66,15 @@ native() {
   check_image
   [[ -f "$STATE/native-users.json" ]] || { echo "run seed-native users first" >&2; exit 2; }
   install -d -m 0700 "$OUT"
-  local tmp
-  tmp=$(mktemp "$STATE/.native.XXXXXX")
-  trap 'rm -f "$tmp"' EXIT  # also when split exits 1 (a gate finding)
+  # Global, not local: the EXIT trap runs after this function has returned.
+  native_tmp=$(mktemp "$STATE/.native.XXXXXX")
+  trap 'rm -f "${native_tmp:-}"' EXIT  # also when split exits 1 (a gate finding)
   docker run --rm --network "$(name)" --user 1000:1000 --log-driver none --cap-drop ALL \
     --security-opt no-new-privileges --entrypoint python \
     -v "$HERE:/t4n:ro" -v "$STATE/native-users.json:/state/native-users.json:ro" -v "$STATE/signal:/signal:ro" \
     "$AUTH_IMAGE" -I /t4n/native.py "$@" \
-    | sed -n 's/^T4NATIVE //p' > "$tmp"
-  python3 -I "$HERE/redact.py" split "$tmp" "$OUT"
-  rm -f "$tmp"
+    | sed -n 's/^T4NATIVE //p' > "$native_tmp"
+  python3 -I "$HERE/redact.py" split "$native_tmp" "$OUT"
 }
 
 probe() {
