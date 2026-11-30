@@ -686,6 +686,9 @@ class Ceremony:
             record = self.step(response)
             if component == "xak-flow-redirect":
                 to, final = data.get("to"), data.get("final_redirect")
+                if isinstance(to, str) and is_callback(urljoin(executor_url, to)):
+                    # As Alkion: a callback reached through a flow redirect is refused.
+                    raise Refused("callback_in_flow_redirect")
                 entry = {"final_redirect": final, "to": location_shape(to, None),
                          "to_equals_executor": to in (executor_pq, executor_url),
                          "to_equals_authorize_path_and_query": to == authorize_pq}
@@ -918,10 +921,11 @@ SETS = {
         "query-dropped-from-code-post", "nat-query-b",
         [RIGHT_CREDENTIALS, ("code", "right", {"drop_query": "rest"})], harness=AFTER),
     # The second authorize changed. The login proof binds client_id, redirect_uri,
-    # code_challenge and code_challenge_method (blueprint alkion-lan.yaml:281,401), not
-    # `state`: another `state` still gets the (PKCE-bound) code, and the client refuses
-    # the callback on its own state check. Another code_challenge is not the bound request:
-    # the server's HTML denial, which the client maps to refused.
+    # code_challenge and code_challenge_method (blueprint alkion-lan.yaml:715, the login
+    # gate's label, and :401, the application policy), not `state`: another `state` still
+    # gets the (PKCE-bound) code, and the client refuses the callback on its own state
+    # check. Another code_challenge is not the bound request: the server answers with a
+    # 302 into a new ceremony, which the client refuses (second_authorize_not_callback).
     "second-authorize-mutated-state": lambda: run_set(
         "second-authorize-mutated-state", "nat-mutated", [RIGHT_CREDENTIALS, RIGHT_CODE],
         second_authorize_extra={"state": secrets.token_urlsafe(16)}, harness=AFTER),

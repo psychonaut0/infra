@@ -479,8 +479,9 @@ def summarize(outdir):
             result = gate(text, json.loads(text), raw_values(raw), capture_leaves(raw))
             totals[kind] += result["findings"]
             files[f"{kind}/{path.name}"] = result["findings"]
-    # SHA256SUMS covers every receipt; summary.json (written here, after it, holding its
-    # hash) and SHA256SUMS itself are the two files outside it.
+    # SHA256SUMS covers every receipt written so far. Outside it: SHA256SUMS itself,
+    # summary.json (written here, after it, holding its hash) and down.json (written later
+    # by `run.sh down`).
     lines = []
     for path in sorted(p for p in out.rglob("*") if p.is_file() and p.name not in ("SHA256SUMS", "summary.json")):
         lines.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.relative_to(out)}")

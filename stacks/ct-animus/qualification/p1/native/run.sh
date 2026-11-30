@@ -68,7 +68,9 @@ native() {
   install -d -m 0700 "$OUT"
   local tmp
   tmp=$(mktemp "$STATE/.native.XXXXXX")
-  docker run --rm --network "$(name)" --user 1000:1000 --log-driver none --entrypoint python \
+  trap 'rm -f "$tmp"' EXIT  # also when split exits 1 (a gate finding)
+  docker run --rm --network "$(name)" --user 1000:1000 --log-driver none --cap-drop ALL \
+    --security-opt no-new-privileges --entrypoint python \
     -v "$HERE:/t4n:ro" -v "$STATE/native-users.json:/state/native-users.json:ro" -v "$STATE/signal:/signal:ro" \
     "$AUTH_IMAGE" -I /t4n/native.py "$@" \
     | sed -n 's/^T4NATIVE //p' > "$tmp"
@@ -177,10 +179,18 @@ case "${1:-}" in
     echo '{"campaign": "done"}' ;;
   down)
     n=$(cat "$STATE/nonce" 2>/dev/null || true)
+    volumes=()
     if [[ -n "$n" ]]; then
-      # Every container on the harness network (the relay, and unnamed mimic or probe
-      # containers a stopped campaign left running), so the network can go too.
-      docker ps -aq --filter "network=$n" | xargs -r docker rm -f >/dev/null 2>&1 || true
+      # Every container on the harness network (Postgres, the Auth server and worker, the
+      # relay, and unnamed mimic or probe containers a stopped campaign left running), with
+      # its anonymous volumes (-v: the Postgres image declares one), so the network can go
+      # too. The named volumes they mount are recorded first and counted below.
+      mapfile -t ids < <(docker ps -aq --filter "network=$n")
+      if (( ${#ids[@]} )); then
+        mapfile -t volumes < <(docker inspect --format '{{range .Mounts}}{{if eq .Type "volume"}}{{println .Name}}{{end}}{{end}}' \
+          "${ids[@]}" 2>/dev/null | sed '/^$/d')
+        docker rm -f -v "${ids[@]}" >/dev/null 2>&1 || true
+      fi
     fi
     "$REDESIGN" down > /dev/null
     rm -f "$STATE/native-users.json"
@@ -189,8 +199,11 @@ case "${1:-}" in
       left=$(( $(docker ps -a --filter "name=^$n-" --format '{{.Names}}' | wc -l) \
              + $(docker ps -aq --filter "network=$n" 2>/dev/null | wc -l) \
              + $(docker network ls --filter "name=^$n\$" --format '{{.Name}}' | wc -l) ))
+      for volume in "${volumes[@]}"; do
+        if docker volume inspect "$volume" >/dev/null 2>&1; then left=$((left + 1)); fi
+      done
     fi
-    result="{\"down\": true, \"native_users_removed\": $([[ -e "$STATE/native-users.json" ]] && echo false || echo true), \"harness_objects_left\": $left}"
+    result="{\"down\": true, \"native_users_removed\": $([[ -e "$STATE/native-users.json" ]] && echo false || echo true), \"harness_volumes_checked\": ${#volumes[@]}, \"harness_objects_left\": $left}"
     if [[ -d "$OUT" ]]; then printf '%s\n' "$result" > "$OUT/down.json"; fi  # after SHA256SUMS; hash it separately
     echo "$result" ;;
   *) echo "usage: T4_STATE=dir $0 up|install|apply|seed|drift|seed-native|native|parked|probe|campaign|down" >&2; exit 2 ;;
