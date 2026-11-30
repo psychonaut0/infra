@@ -622,8 +622,8 @@ checks that the `redesign/` files still have those hashes.
     `$T4_STATE/native-users.json` (0600).
   - `native SET...` runs `native.py` in a throwaway container on the same `--internal`
     network with the actor's flags and read-only mounts.
-  - `campaign` is the recorded T1 sequence.
-  - `probe` is reserved for T4 (the Dart probe) and exits 2.
+  - `campaign` is the recorded sequence; since T4 it is the campaign in the next section.
+  - `probe` runs the compiled Dart probe (T4, next section).
 - `native.py` mimics Alkion's native sequence (spec decision 1):
   - discovery;
   - a fresh jar per ceremony;
@@ -652,3 +652,81 @@ T4_STATE=<new private 0700 dir> qualification/p1/native/run.sh campaign
 T4_STATE=<same dir> qualification/p1/native/run.sh down
 python3 -m pytest -q -p no:cacheprovider qualification/p1/native/test_native_harness.py
 ```
+
+## Native client (2026-11-29)
+
+Plan task T4: the T1 harness promoted to the native qualification (N1–N5 and N8). The
+2026-11-24 table in [Isolated campaign at the final tree](#isolated-campaign-at-the-final-tree-2026-11-24)
+is historical and is not re-pinned. This work changes only `native/` and this README:
+`git diff origin/master -- stacks/ct-animus` touches no file in `blueprints/`,
+`rollback/`, `ops/`, `qualification/p1/redesign/` or the edge (`stacks/ct-mgmt/`).
+The drift pins stay `e5c5d91f…` (forward) and `d36b69bb…` (rollback).
+
+**What T4 adds to `native/`:**
+- `native.py` cases for the rest of N4, the replays, `query` dropped and the first-authorize variants, with the request bound at 12 (spec decision 1.7 as revised after T1).
+  - Harness-only steps are marked as such and are never part of the client trace:
+    - an authorize GET after a refusal (does the same jar get a code?);
+    - authorize replays;
+    - a second token POST with the same code.
+- `run.sh probe CASE` runs the Dart probe from public Alkion (`app/tool/animus_native_signin_probe.dart`, compiled with `dart compile exe`).
+  - It runs as the container entrypoint in the pinned Auth image (ID checked), with the binary mounted read-only.
+  - It sits on the harness network.
+  - Its credentials arrive on stdin only.
+- `wire.py` is a byte relay (alias `wire-relay`) that every probe socket goes through.
+  - It records, per request, the kind, the method and the header names as the server receives them, never a value.
+  - The probe's own report reads header names from its request object; the relay is the server-side evidence that the token POST carries no Cookie.
+- `happy.trace.json` is the T2 trace file, copied unchanged from Alkion `ff9d4d86` (`app/test/animus/fixtures/native_signin/happy.trace.json`).
+- `run.sh parked SET COMMAND…` parks a native set after an accepted answer while one deactivation runs.
+
+**Run** (infra `e0829d7`, clean tree, 2026-11-30 14:48–14:55 UTC):
+- `T4_STATE=<new private 0700 dir> NATIVE_PROBE=<binary> native/run.sh campaign` → `{"campaign": "done"}`, exit 0.
+- `native/run.sh down` → `{"down": true, "harness_objects_left": 0}`; `docker ps -a` and `docker network ls` show no `p1g-*`.
+- The probe binary was built from Alkion `ff9d4d86`, sha256 `f96e008681d6e3fd5b30874bb9145ea806a57458eea49a089df819466fe857ed`. It runs in the pinned image (glibc 2.41).
+- Receipts are private (Animus `.data/hosting/native-signin-20261129/t4/campaign-20261130/`). `SHA256SUMS` over 140 files is `ac1c4fa40d6f734997fdae122f57458352e756d35611373a3fa36f5b2355ec82`; `00-up` is `b7dbe15f…12c8`.
+
+| File | sha256 |
+| --- | --- |
+| `qualification/p1/native/native.py` | `c77edf619efa956e864e024a616562a47d7dcaaad7fe4a3b6d66f8078c8624ab` |
+| `qualification/p1/native/seed_native.py` | `7608d82ca5892294ccebb8a253f4643baef5f465ba618e4d0fa7caae58794b60` |
+| `qualification/p1/native/redact.py` | `9da0e60b4e17e19da48c0872038681dab106e00a4ac780eee44b7ef5124904bf` |
+| `qualification/p1/native/run.sh` | `8765e702afca43235ec4f2762b5880a767cb823b5c473dc5c663dc3f9cd29dd9` |
+| `qualification/p1/native/wire.py` | `8b379921eea555bdb70a0c27afae317f6c09b69c6fc1a7c3046f8c6be8d5bd0a` |
+| `qualification/p1/native/probe.py` | `79dfd4383b343a54482994589b33a8534c72d15bfe80dd7841ef11264d5d714a` |
+| `qualification/p1/native/happy.trace.json` | `9d4a6ffc4d8b9d2eb7f2803a9cf251e58435be31dd16905d598ac32e0595cd1f` |
+
+**Drift (N8).** `run.sh drift forward` → PASS before the native cases (04) and after them (19). `drift rollback` → PASS (21). `drift forward` after re-applying → PASS (25). Every check used the existing pins. All three applies were valid, without warnings.
+
+**Dart probe:**
+
+| Case | Result |
+| --- | --- |
+| Happy | 2 screens, 2 POSTs, code redeemed (200). `hub_authentication_policy` matches, `hub_factor_time` ≤ `auth_time`, claim names as P1 B6. Client trace equals `happy.trace.json` |
+| Wrong password | `credentials`, `credentials:incorrect`, `code`: one ceremony, code redeemed |
+| Rollback | `unsupported` at the first Prompt: 0 POSTs (the relay saw only discovery, authorize and one executor GET), no code |
+
+On the wire, each token POST carried `User-Agent, Content-Type, Accept, content-length, host` and no Cookie. Every other request kind matched the probe's trace count for count.
+
+**Python mimic** (one synthetic account per ceremony):
+
+| Case | Result |
+| --- | --- |
+| Happy and reforward | 2 screens, 1 ceremony, code. The `authorize`/`executor` trace equals `happy.trace.json` (18). The executor URL byte-matches every 302 |
+| Wrong password, wrong code | Retried in one ceremony, code |
+| Unknown user, inactive | The credentials screen again with `response_errors` ("incorrect"), no session |
+| Outside group, superuser, no device | `refused` (`access-denied`), no session |
+| Deactivated after the password or after the code (parked, `redesign/run.sh seed deactivate:`) | `refused`, no session, no login event |
+| Over 300 s after the password, after the code, or on screen 1 (real 305 s waits) | `refused` (the notice), no session |
+| `query` dropped on the code POST, as the client | The 302 points at the query-less URL and fails the same-URL check: `unsupported`, no session, no code |
+| `query` dropped from the code POST on | The login happens unbound, then a final redirect to `/`: `unsupported`, session but no code; a later authorize starts a new ceremony |
+| `query` dropped on the code POST only, put back by the harness on the next GET | Code. The executor stores `query` on every request, so the login request is bound again (a server fact, not client behaviour) |
+| Replays | Same code at the token endpoint: 400, no tokens. Same authorize request, same jar: HTML 200 denial. Fresh jar: a new ceremony. New request without `prompt` in the same jar: HTML 200 denial |
+| First authorize with `prompt=none`, `response_type=token` or an unregistered redirect | HTML: `unsupported`, nothing sent |
+| First authorize with no `prompt`, `plain` PKCE, `response_mode=fragment` or scope without `openid` | The normal flow starts (closed on screen 1 here). That the application policy refuses these at the end is P1 B2, not rerun here |
+
+Every refusal was followed by a harness authorize GET in the same jar, and each one started a new ceremony: no code was ever issued.
+
+The session inventories (17, 27) count sessions only for the accounts that finished a ceremony with a code, plus `query` dropped from the code POST on.
+
+The server never sent a callback (code or `error`) on a first authorize, or HTML/4xx/5xx/`error` on a second authorize outside the replays. Those mappings are covered by the T2 fixture-mutation tests only.
+
+**Redaction.** The 26 redacted captures and 26 records files had 0 gate findings; the raw files had 20–103 each. The happy, wrong-password, wrong-code, rollback and reforward redacted captures are byte-identical to T1's (`5eb63489…`, `aca71ff1…`, `80db7634…`, `88b2d7db…`, `212d4716…`), so the Alkion fixtures made from T1 still match.
