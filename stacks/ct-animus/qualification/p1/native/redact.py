@@ -29,7 +29,10 @@ and those keys carrying anything but a placeholder.
   redact.py split NATIVE_JSON OUTDIR   # raw/, records/, redacted/, gate/ per set; one JSON line
   redact.py gate REDACTED [--raw RAW]  # one JSON line
   redact.py summary OUTDIR             # re-gate every file, write SHA256SUMS; one JSON line
-  redact.py trace RECORDS TRACE_JSON   # the mimic's authorize/executor trace against the T2 file
+  redact.py trace LEFT RIGHT           # two client traces (file, records, probe report); exit 1 if unequal
+
+Every command exits non-zero on a gate finding or an unequal trace; `split` then deletes
+the redacted capture that failed.
 """
 import hashlib
 import json
@@ -72,7 +75,34 @@ KINDS = {"discovery", "authorize", "executor", "token", "jwks", "harness-authori
 REQUEST_HEADERS = {"Accept", "Content-Type", "Cookie", "Origin", "Referer", "User-Agent", "X-Authentik-CSRF"}
 BODY_KEYS = {"component", "uid_field", "password", "code", "grant_type", "redirect_uri", "client_id",
              "code_verifier"}
-KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+# Dictionary keys and response header names are allow-listed: the sets seen in the T4
+# campaign (2026-11-30) against the pinned 2026.8.5 image, plus the capture's own
+# wrapper keys. Anything else becomes "redacted_key" / "Redacted" and fails the gate.
+ALLOWED_KEYS = frozenset({
+    "acr_values_supported", "alg", "allow_show_password", "application_pre", "application_pre_launch",
+    "authorization_endpoint", "backchannel_logout_session_supported", "backchannel_logout_supported",
+    "background", "background_themed_urls", "cancel_url", "captcha_stage", "challenge", "choices",
+    "claims_parameter_supported", "claims_supported", "code", "code_challenge_methods_supported", "component",
+    "configuration_stages", "device_authorization_endpoint", "device_challenges", "device_class", "device_uid",
+    "dpop_signing_alg_values_supported", "e", "enable_remember_me", "end_session_endpoint", "error_message",
+    "field_key", "fields", "final_redirect", "flow_designation", "flow_info", "frontchannel_logout_session_supported",
+    "frontchannel_logout_supported", "grant_types_supported", "id_token_signing_alg_values_supported",
+    "initial_value", "introspection_endpoint", "issuer", "jwks_uri", "keys", "kid", "kty", "label", "last_used",
+    "layout", "length", "n", "non_field_errors", "non_json", "order", "over_limit", "passkey_challenge",
+    "password_fields", "pending_user", "pending_user_avatar", "pending_user_identifier", "placeholder",
+    "primary_action", "request_parameter_supported", "required", "response_errors", "response_modes_supported",
+    "response_types_supported", "revocation_endpoint", "scopes_supported", "show_source_labels", "sources",
+    "string", "sub_text", "subject_types_supported", "title", "to", "token_endpoint",
+    "token_endpoint_auth_methods_supported", "type", "use", "user_fields", "userinfo_endpoint", "x5c", "x5t",
+    "x5t#S256",
+})
+ALLOWED_RESPONSE_HEADERS = frozenset({
+    "access-control-allow-origin", "allow", "cache-control", "connection", "content-language", "content-length",
+    "content-type", "date", "location", "pragma", "referrer-policy", "server", "set-cookie", "vary",
+    "x-authentik-id", "x-content-type-options", "x-frame-options", "x-powered-by",
+})
+UNLISTED_KEY = "redacted_key"
+UNLISTED_NAME = "Redacted"
 EXPIRED = "Thu, 01 Jan 1970 00:00:00 GMT"
 FUTURE = "Fri, 01 Jan 2100 00:00:00 GMT"
 
@@ -158,7 +188,7 @@ class Redactor:
         return "redacted"
 
     def key(self, key):
-        return key if isinstance(key, str) and KEY.fullmatch(key) else "redacted_key"
+        return key if key in ALLOWED_KEYS else UNLISTED_KEY
 
     def json(self, value, key=None):
         if isinstance(value, dict):
@@ -226,7 +256,7 @@ class Redactor:
                 value = value if re.fullmatch(r"[a-z]+/[a-z0-9.+-]+(; ?charset=[A-Za-z0-9-]+)?", value) else "redacted"
             else:
                 value = "redacted"
-            out.append([name if re.fullmatch(r"[A-Za-z0-9-]{1,64}", name) else "Redacted", value])
+            out.append([name if lower in ALLOWED_RESPONSE_HEADERS else UNLISTED_NAME, value])
         return out
 
     # ---- one capture
@@ -239,8 +269,8 @@ class Redactor:
                 "kind": exchange["kind"] if exchange["kind"] in KINDS else "redacted",
                 "request": {"method": request["method"] if request["method"] in ("GET", "POST") else "redacted",
                             "url": self.url(request["url"]),
-                            "header_names": [n if n in REQUEST_HEADERS else "Redacted" for n in request["header_names"]],
-                            "body_keys": [k if k in BODY_KEYS else "redacted" for k in request["body_keys"]]},
+                            "header_names": [n if n in REQUEST_HEADERS else UNLISTED_NAME for n in request["header_names"]],
+                            "body_keys": [k if k in BODY_KEYS else UNLISTED_KEY for k in request["body_keys"]]},
                 "response": {"status": response["status"] if isinstance(response["status"], int) else 0,
                              "headers": self.headers(response["headers"]),
                              "body": self.json(response["body"])}})
@@ -306,8 +336,52 @@ def raw_values(raw):
     return values
 
 
-def gate(text, parsed, secrets_from_raw=()):
-    """Findings by rule; never a matched value."""
+# Public protocol names the records list on purpose: token-reply keys, ID-token claim
+# names (also in discovery's claims_supported), Prompt field types, the app's public
+# callback scheme (echoed in Access-Control-Allow-Origin).
+PUBLIC_NAMES = frozenset({
+    "access_token", "id_token", "refresh_token", "token_type", "expires_in", "scope", "error", "error_description",
+    "request_id", "acr", "amr", "aud", "auth_time", "exp", "given_name", "groups", "hub_authentication_policy",
+    "hub_factor_time", "iat", "iss", "jti", "name", "nickname", "nonce", "preferred_username", "sid", "sub",
+    "checkbox", "text", "static",
+} | APP_SCHEMES | {scheme + ":" for scheme in APP_SCHEMES})
+EXEMPT_LITERALS = frozenset(
+    ALLOWED_KEYS | ALLOWED_RESPONSE_HEADERS | REQUEST_HEADERS | BODY_KEYS | KINDS | USER_FIELDS | ALLOWED_SEGMENTS
+    | {v for values in ENUMS.values() for v in values} | {v for values in CONSTANTS.values() for v in values}
+    | PUBLIC_NAMES | {"GET", "POST"})
+CONTENT_TYPE = re.compile(r"[a-z]+/[a-z0-9.+-]+(; ?charset=[A-Za-z0-9-]+)?")
+
+
+def leaves(value):
+    if isinstance(value, dict):
+        for v in value.values():
+            yield from leaves(v)
+    elif isinstance(value, list):
+        for v in value:
+            yield from leaves(v)
+    elif isinstance(value, str):
+        yield value
+
+
+def capture_leaves(raw):
+    """Every string leaf of the raw capture that the allow-list does not keep by design."""
+    return {v for v in leaves(raw.get("capture", [])) if len(v) >= 4 and v not in EXEMPT_LITERALS
+            and v.lower() not in ALLOWED_RESPONSE_HEADERS and not COMPONENT.fullmatch(v) and not CONTENT_TYPE.fullmatch(v)}
+
+
+def keys_of(value):
+    if isinstance(value, dict):
+        for k, v in value.items():
+            yield k
+            yield from keys_of(v)
+    elif isinstance(value, list):
+        for v in value:
+            yield from keys_of(v)
+
+
+def gate(text, parsed, secrets_from_raw=(), raw_leaves=()):
+    """Findings by rule; never a matched value. `raw_leaves`: every raw string leaf must
+    not come back as a leaf, and the long ones (16+ characters) not even inside one."""
     findings = {}
 
     def hit(rule, count=1):
@@ -322,13 +396,19 @@ def gate(text, parsed, secrets_from_raw=()):
     long_values = [v for v in secrets_from_raw if len(v) >= 6]
     for value in long_values:
         hit("raw-value", 1 if value in text else 0)
+    output_leaves = set(leaves(parsed))
+    hit("raw-leaf", len(output_leaves & set(raw_leaves)))
+    hit("raw-leaf-substring", sum(1 for v in raw_leaves if len(v) >= 16 and v in text))
+    hit("unlisted-key", sum(1 for k in keys_of(parsed) if k == UNLISTED_KEY))
+    hit("unlisted-name", sum(1 for v in output_leaves if v in (UNLISTED_NAME, UNLISTED_KEY)))
     keyed = 0
     for key, value in walk(parsed):
         if key in KEYED or key in KEYED_HEADERS:
             keyed += 1
             hit("keyed-not-placeholder:" + key, 0 if value in PLACEHOLDERS else 1)
     return {"findings": sum(findings.values()), "by_rule": dict(sorted(findings.items())),
-            "raw_values_checked": len(long_values), "keyed_values_checked": keyed}
+            "raw_values_checked": len(long_values), "raw_leaves_checked": len(raw_leaves),
+            "keyed_values_checked": keyed}
 
 
 # ---------------------------------------------------------------- files
@@ -357,13 +437,13 @@ def split(native_json, outdir):
         raw_text, records = dump(raw), raw.get("records", {"harness_error": raw.get("harness_error")})
         redacted, redactor = redact_set(name, raw)
         redacted_text, records_text = dump(redacted), dump(records)
-        secrets_from_raw = raw_values(raw)
+        secrets_from_raw, raw_leaves = raw_values(raw), capture_leaves(raw)
         result = {
             "raw_sha256": write_private(out / "raw" / f"{name}.json", raw_text),
             "records_sha256": write_private(out / "records" / f"{name}.json", records_text),
             "redacted_sha256": write_private(out / "redacted" / f"{name}.json", redacted_text),
-            "gate": gate(redacted_text, redacted, secrets_from_raw),
-            "records_gate": gate(records_text, records, secrets_from_raw),
+            "gate": gate(redacted_text, redacted, secrets_from_raw, raw_leaves),
+            "records_gate": gate(records_text, records, secrets_from_raw, raw_leaves),
             "raw_positive_control": gate(raw_text, raw)["findings"],
             "redacted_byte_relation": byte_relation(redacted["exchanges"], "http://" + PLACEHOLDER_HOST),
             "raw_byte_relation": byte_relation(raw.get("capture", []), "http://auth.lan"),
@@ -374,9 +454,16 @@ def split(native_json, outdir):
         else:
             result.update({key: records.get(key) for key in ("outcome", "screens", "distinct_screens", "ceremonies",
                                                               "posts", "byte_match")})
+        if result["gate"]["findings"] or result["records_gate"]["findings"]:
+            # Fail closed: a redacted capture that did not pass the gate is never kept.
+            (out / "redacted" / f"{name}.json").unlink()
+            result["redacted_sha256"] = None
+            result["redacted_deleted"] = True
         write_private(out / "gate" / f"{name}.json", dump(result))
         summary[name] = result
     print(json.dumps(summary, sort_keys=True))
+    if any(r.get("redacted_deleted") for r in summary.values()):
+        raise SystemExit(1)
 
 
 def summarize(outdir):
@@ -389,29 +476,45 @@ def summarize(outdir):
             text = path.read_text()
             raw_path = out / "raw" / path.name
             raw = json.loads(raw_path.read_text()) if raw_path.exists() else {}
-            result = gate(text, json.loads(text), raw_values(raw))
+            result = gate(text, json.loads(text), raw_values(raw), capture_leaves(raw))
             totals[kind] += result["findings"]
             files[f"{kind}/{path.name}"] = result["findings"]
+    # SHA256SUMS covers every receipt; summary.json (written here, after it, holding its
+    # hash) and SHA256SUMS itself are the two files outside it.
     lines = []
-    for path in sorted(p for p in out.rglob("*") if p.is_file() and p.name != "SHA256SUMS"):
+    for path in sorted(p for p in out.rglob("*") if p.is_file() and p.name not in ("SHA256SUMS", "summary.json")):
         lines.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.relative_to(out)}")
     sums = "\n".join(lines) + "\n"
     sums_sha = write_private(out / "SHA256SUMS", sums)
-    print(json.dumps({"redact_py_sha256": redactor_sha, "gate_findings": totals, "files_gated": files,
-                      "sha256sums_sha256": sums_sha, "files_summed": len(lines)}, sort_keys=True))
+    text = json.dumps({"redact_py_sha256": redactor_sha, "gate_findings": totals, "files_gated": files,
+                       "sha256sums_sha256": sums_sha, "files_summed": len(lines)}, sort_keys=True) + "\n"
+    summary_sha = write_private(out / "summary.json", text)
+    print(json.dumps({"summary_json_sha256": summary_sha, **json.loads(text)}, sort_keys=True))
+    if sum(totals.values()):
+        raise SystemExit(1)
 
 
-def compare_trace(records_path, trace_path):
-    """Spec decision 10: the Alkion trace (checked in as TRACE_JSON) must equal the
-    harness's native trace, compared on the client's own requests (authorize, executor)."""
-    trace = json.loads(Path(records_path).read_text()).get("trace", [])
-    mimic = [entry for entry in trace if entry.get("kind") in ("authorize", "executor")]
-    expected = json.loads(Path(trace_path).read_text())
-    first = next((i for i, (a, b) in enumerate(zip(mimic, expected)) if a != b), None)
-    print(json.dumps({"mimic_entries": len(mimic), "file_entries": len(expected), "equal": mimic == expected,
-                      "first_difference": first if mimic != expected else None,
-                      "trace_file_sha256": hashlib.sha256(Path(trace_path).read_bytes()).hexdigest()},
+def client_trace(path):
+    """The client's own requests (authorize, executor) from a trace file, a records file
+    or a probe report."""
+    data = json.loads(Path(path).read_text())
+    trace = data if isinstance(data, list) else data.get("trace", [])
+    return [entry for entry in trace if entry.get("kind") in ("authorize", "executor")]
+
+
+def compare_trace(left_path, right_path):
+    """Spec decision 10: two client traces must be equal (Alkion's T2 file, the mimic's
+    records, the Dart probe's report). Exits non-zero when they differ."""
+    left, right = client_trace(left_path), client_trace(right_path)
+    first = next((i for i, (a, b) in enumerate(zip(left, right)) if a != b), None)
+    equal = left == right and bool(left)
+    print(json.dumps({"left_entries": len(left), "right_entries": len(right), "equal": equal,
+                      "first_difference": None if equal else (first if first is not None else min(len(left), len(right))),
+                      "left_sha256": hashlib.sha256(Path(left_path).read_bytes()).hexdigest(),
+                      "right_sha256": hashlib.sha256(Path(right_path).read_bytes()).hexdigest()},
                      sort_keys=True))
+    if not equal:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
@@ -421,7 +524,10 @@ if __name__ == "__main__":
     elif command == "gate" and len(sys.argv) in (3, 5):
         text = Path(sys.argv[2]).read_text()
         raw = json.loads(Path(sys.argv[4]).read_text()) if len(sys.argv) == 5 and sys.argv[3] == "--raw" else {}
-        print(json.dumps(gate(text, json.loads(text), raw_values(raw)), sort_keys=True))
+        result = gate(text, json.loads(text), raw_values(raw), capture_leaves(raw))
+        print(json.dumps(result, sort_keys=True))
+        if result["findings"]:
+            raise SystemExit(1)
     elif command == "trace" and len(sys.argv) == 4:
         compare_trace(sys.argv[2], sys.argv[3])
     elif command == "summary" and len(sys.argv) == 3:

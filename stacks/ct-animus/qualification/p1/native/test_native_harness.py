@@ -66,7 +66,9 @@ class IsolationTests(unittest.TestCase):
         self.assertIn('docker run --rm --network "$(name)" --user 1000:1000 --log-driver none --entrypoint python', runs[0])
         self.assertIn('docker run --rm --name "$n-relay" --network "$n" --network-alias wire-relay --user 1000:1000 '
                       '--log-driver none', runs[1])
-        self.assertIn('docker run --rm -i --network "$n" --user 1000:1000 --log-driver none --entrypoint /probe', runs[2])
+        self.assertIn('docker run --rm -i --network "$n" --user 1000:1000 --log-driver none --cap-drop ALL', runs[2])
+        self.assertEqual(self.script.count("--cap-drop ALL"), 2)  # the relay and the probe
+        self.assertEqual(self.script.count("--security-opt no-new-privileges"), 2)
         mounts = re.findall(r'-v "([^"]+)"', self.script)
         self.assertEqual(mounts, ["$HERE:/t4n:ro", "$STATE/native-users.json:/state/native-users.json:ro",
                                   "$STATE/signal:/signal:ro", "$HERE:/t4n:ro", "$probe_bin:/probe:ro"])
@@ -89,6 +91,9 @@ class IsolationTests(unittest.TestCase):
         self.assertIn('python3 -I "$HERE/probe.py" input "$pcase" "$STATE/native-users.json" \\\n    | docker run --rm -i',
                       probe)
         self.assertIn("check_image", probe)
+        self.assertIn('[[ "$digest" == "$PROBE_SHA256" ]] || { echo "probe binary sha256 mismatch"', probe)
+        self.assertIn("PROBE_SHA256=${NATIVE_PROBE_SHA256:-f96e008681d6e3fd5b30874bb9145ea806a57458eea49a089df819466fe857ed}",
+                      self.script)
         self.assertIn('docker rm -f "$n-relay"', probe)
         self.assertIn('docker rm -f "$n-relay"', self.script.split("  down)")[1])
         source = (ROOT / "probe.py").read_text()
@@ -96,6 +101,20 @@ class IsolationTests(unittest.TestCase):
         self.assertEqual(re.findall(r"print\((.*)\)", source), ["json.dumps(result_line, sort_keys=True)"])
         self.assertEqual(native.ISSUER, probe_helper.ISSUER)
         self.assertEqual(native.REDIRECT, probe_helper.REDIRECT)
+
+    def test_probe_summary_enforces_its_invariants(self):
+        import subprocess
+        import sys
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "happy.probe.json").write_text(json.dumps({"outcome": "code", "token": {"redeemed": True},
+                                                             "trace": json.loads((ROOT / "happy.trace.json").read_text())}))
+            (d / "happy.wire.raw").write_text("")  # no token POST seen on the wire
+            run = subprocess.run([sys.executable, "-I", str(ROOT / "probe.py"), "summary", "happy", str(d), "x",
+                                  str(ROOT / "happy.trace.json")], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 1)
+            self.assertFalse(json.loads(run.stdout)["checks"]["token_posts_match_outcome"])
 
     def test_wire_relay_logs_names_only(self):
         source = (ROOT / "wire.py").read_text()
@@ -115,6 +134,18 @@ class IsolationTests(unittest.TestCase):
         self.assertEqual([t["kind"] for t in trace], ["authorize"] + ["executor"] * 6 + ["authorize"])
         self.assertEqual(hashlib.sha256((ROOT / "happy.trace.json").read_bytes()).hexdigest(),
                          "9d4a6ffc4d8b9d2eb7f2803a9cf251e58435be31dd16905d598ac32e0595cd1f")
+
+    def test_campaign_stops_on_any_failure(self):
+        campaign = self.script.split("  campaign)")[1].split("  down)")[0]
+        self.assertIn("set -euo pipefail", self.script)
+        self.assertIn('wait "$pid" || {', campaign)
+        self.assertNotIn("\n    wait\n", campaign)
+        for compared in ("18a-trace-mimic-happy", "18b-trace-probe-happy", "18c-trace-wrong-password-mimic-probe",
+                         "23b-trace-rollback-mimic-probe", "26b-trace-mimic-reforward"):
+            self.assertIn(compared, campaign)
+        self.assertIn('python3 -I "$HERE/redact.py" summary "$OUT"\n', campaign)
+        self.assertNotIn('summary.json"', campaign)
+        self.assertIn('> "$OUT/down.json"', self.script)
 
     def test_redesign_files_are_the_pinned_2026_11_24_ones(self):
         readme = (P1 / "README.md").read_text()
@@ -157,6 +188,8 @@ class MimicTests(unittest.TestCase):
                                           "location_check:origin"),
             "encoded slash": (response(location=first_location("/if/flow/a%2Fb/")), "location_check:path"),
             "backslash": (response(location=first_location("/if/flow/a\\b/")), "location_check:path"),
+            "fragment": (response(location=first_location() + "#x"), "location_check:path"),
+            "tab in path": (response(location=first_location("/if/flow/ani\tmus/")), "location_check:path"),
             "nested": (response(location=first_location("/if/flow/a/b/")), "location_check:path"),
             "too long": (response(location=first_location("/if/flow/" + "a" * 65 + "/")), "location_check:path"),
             "no next": (response(location=first_location(nexts=())), "location_check:exactly_one_next"),
@@ -172,6 +205,19 @@ class MimicTests(unittest.TestCase):
         for label, (first, reason) in cases.items():
             with self.subTest(label):
                 self.assertEqual(derive(first)[1], ("unsupported", reason))
+
+    def test_only_302_is_followed_and_a_callback_redirect_is_refused(self):
+        for status in (301, 303, 307, 308):
+            with self.subTest(status=status):
+                self.assertEqual(derive(response(status, location=first_location()))[1],
+                                 ("unsupported", f"first_authorize_{status}"))
+        self.assertEqual(derive(response(303, location=native.REDIRECT + "?code=x"))[1],
+                         ("refused", "callback_on_first_authorize"))
+        self.assertEqual(derive(response(location=first_location("/if/flow/animus-lan-normal/\n")))[1],
+                         ("unsupported", "location_check:path"))
+        source = (ROOT / "native.py").read_text()
+        self.assertIn('same = response.status == 302 and response.location in (executor_pq, executor_url)', source)
+        self.assertIn('raise Refused("callback_from_executor")', source)
 
     def test_first_authorize_other_replies(self):
         self.assertEqual(derive(response(200, ctype="text/html"))[1], ("unsupported", "first_authorize_html"))
@@ -259,7 +305,7 @@ def synthetic_raw():
          "response": {"status": 200, "headers": [date, ["Content-Type", "application/json"], rid],
                       "body": {"component": "ak-stage-identification", "password_fields": True, "user_fields": ["username"],
                                "flow_designation": "authentication", "application_pre": "Alkion (animus-lan) commissioning",
-                               "captcha_stage": None, "sources": [], "pk": 7,
+                               "captcha_stage": None, "sources": [], "order": 7,
                                "flow_info": {"title": "CT117 192.168.3.2", "cancel_url": "http://auth.lan/flows/-/cancel/"},
                                "response_errors": {"non_field_errors": [{"string": "Failed", "code": "invalid"}]}}}},
         {"kind": "executor", "request": {"method": "POST", "url": executor, "header_names": ["Accept", "Content-Type"],
@@ -339,7 +385,7 @@ class RedactionTests(unittest.TestCase):
         self.assertEqual(body["flow_designation"], "authentication")
         self.assertEqual(body["sources"], [])
         self.assertIsNone(body["captcha_stage"])
-        self.assertEqual(body["pk"], 0)
+        self.assertEqual(body["order"], 0)
         self.assertEqual(body["application_pre"], "redacted")
         self.assertEqual(body["response_errors"], {"non_field_errors": [{"code": "redacted", "string": "redacted"}]})
         validate = self.redacted["exchanges"][3]["response"]["body"]
@@ -362,6 +408,72 @@ class RedactionTests(unittest.TestCase):
         out = redact.Redactor().url("http://auth.lan/if/flow/x/?secret=1&state=abc#frag")
         self.assertEqual(out, "http://identity.example.test/if/flow/test-flow/?redacted=redacted&state=state-1#redacted")
         self.assertEqual(redact.Redactor().url("http://192.168.3.2/private/"), "http://other.example.test/redacted/")
+
+    def test_keys_and_header_names_are_allow_listed(self):
+        raw = synthetic_raw()
+        raw["capture"][1]["response"]["body"]["surprise_field"] = "x"
+        raw["capture"][1]["response"]["headers"].append(["X-Surprise", "x"])
+        redacted, _ = redact.redact_set("happy", raw)
+        body = redacted["exchanges"][1]["response"]["body"]
+        self.assertIn("redacted_key", body)
+        self.assertNotIn("surprise_field", body)
+        self.assertIn(["Redacted", "redacted"], redacted["exchanges"][1]["response"]["headers"])
+        result = redact.gate(json.dumps(redacted), redacted, redact.raw_values(raw), redact.capture_leaves(raw))
+        self.assertEqual(result["by_rule"], {"unlisted-key": 1, "unlisted-name": 1})
+
+    def test_raw_leaves_must_not_come_back(self):
+        leaked = json.loads(self.text)
+        leaked["exchanges"][1]["response"]["body"]["primary_action"] = "Alkion (animus-lan) commissioning"
+        result = redact.gate(json.dumps(leaked), leaked, (), redact.capture_leaves(self.raw))
+        self.assertIn("raw-leaf", result["by_rule"])
+        self.assertIn("raw-leaf-substring", result["by_rule"])
+
+    def run_cli(self, *args):
+        import subprocess
+        import sys
+        return subprocess.run([sys.executable, "-I", str(ROOT / "redact.py"), *map(str, args)],
+                              capture_output=True, text=True)
+
+    def test_failures_exit_non_zero_and_delete_the_redacted_capture(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            raw = synthetic_raw()
+            raw["capture"][1]["response"]["body"]["surprise_field"] = "x"  # an unlisted key fails the gate
+            source = Path(tmp) / "in.json"
+            source.write_text(json.dumps({"happy": raw}))
+            result = self.run_cli("split", source, Path(tmp) / "out")
+            self.assertEqual(result.returncode, 1)
+            self.assertFalse((Path(tmp) / "out" / "redacted" / "happy.json").exists())
+            self.assertTrue(json.loads(result.stdout)["happy"]["redacted_deleted"])
+            bad = Path(tmp) / "bad.json"
+            bad.write_text(json.dumps({"x": "auth.lan"}))
+            self.assertEqual(self.run_cli("gate", bad).returncode, 1)
+            good = Path(tmp) / "good.json"
+            good.write_text(json.dumps({"x": "redacted"}))
+            self.assertEqual(self.run_cli("gate", good).returncode, 0)
+            trace = ROOT / "happy.trace.json"
+            self.assertEqual(self.run_cli("trace", trace, trace).returncode, 0)
+            shorter = Path(tmp) / "short.json"
+            shorter.write_text(json.dumps(json.loads(trace.read_text())[:-1]))
+            self.assertEqual(self.run_cli("trace", trace, shorter).returncode, 1)
+
+    def test_sha256sums_covers_everything_but_itself_and_the_summary(self):
+        import subprocess
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "in.json"
+            source.write_text(json.dumps({"happy": self.raw}))
+            out = Path(tmp) / "out"
+            self.assertEqual(self.run_cli("split", source, out).returncode, 0)
+            result = self.run_cli("summary", out)
+            self.assertEqual(result.returncode, 0)
+            printed = json.loads(result.stdout)
+            self.assertEqual(printed["summary_json_sha256"],
+                             hashlib.sha256((out / "summary.json").read_bytes()).hexdigest())
+            sums = (out / "SHA256SUMS").read_text()
+            self.assertNotIn("summary.json", sums)
+            check = subprocess.run(["sha256sum", "-c", "--quiet", "SHA256SUMS"], cwd=out, capture_output=True, text=True)
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
 
     def test_split_writes_private_files(self):
         import os

@@ -59,7 +59,7 @@ REQUEST_TIMEOUT = 20
 BODY_LIMIT = 1 << 20
 MAX_COOKIES = 16
 MAX_COOKIE_BYTES = 4096
-SLUG_PATH = re.compile(r"^/if/flow/([A-Za-z0-9_-]{1,64})/$")
+SLUG_PATH = re.compile(r"/if/flow/([A-Za-z0-9_-]{1,64})/")  # used with fullmatch
 SAFE_BYTES = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-~")
 MASKED_CODE = "masked-code"
 RETRY_PAUSE_SECONDS = 3
@@ -490,7 +490,7 @@ class Ceremony:
     `code_replay` sends the token POST a second time with the same code."""
 
     def __init__(self, label, answers, enforce_window=True, retry_pause=RETRY_PAUSE_SECONDS,
-                 authorize_extra=None, harness=(), code_replay=False):
+                 authorize_extra=None, harness=(), code_replay=False, second_authorize_extra=None):
         self.label = label
         self.retry_pause = retry_pause
         self.answers = list(answers)
@@ -498,6 +498,7 @@ class Ceremony:
         self.authorize_extra = authorize_extra or {}
         self.harness = tuple(harness)
         self.code_replay = code_replay
+        self.second_authorize_extra = second_authorize_extra or {}
         self.query_dropped = None
         self.waits = []
         self.client = Client()
@@ -624,6 +625,7 @@ class Ceremony:
             "retry_pause_seconds": self.retry_pause,
             "authorize_extra": sorted(self.authorize_extra),
             "query_dropped": self.query_dropped,
+            "second_authorize_mutated": sorted(self.second_authorize_extra),
             "waits": self.waits,
             "harness_checks": checks,
         }
@@ -660,9 +662,15 @@ class Ceremony:
         response = self.send("executor", "GET", executor_url, jar=self.jar)
         first_identification = True
         while True:
-            if response.status in REDIRECT_STATUSES and response.location is not None:
-                same = response.location == executor_pq or response.location == executor_url
-                self.byte_matches.append({"step": len(self.client.trace), "location_form": location_shape(response.location, None)["form"],
+            if response.status in REDIRECT_STATUSES:
+                # As Alkion: a callback here is refused; otherwise only a 302 back to the
+                # same executor URL is followed (any other 3xx or target: unsupported).
+                if response.location is not None and is_callback(urljoin(executor_url, response.location)):
+                    self.step(response)
+                    raise Refused("callback_from_executor")
+                same = response.status == 302 and response.location in (executor_pq, executor_url)
+                self.byte_matches.append({"step": len(self.client.trace), "status": response.status,
+                                          "location_form": (location_shape(response.location, None) or {}).get("form"),
                                           "equals_built_executor_url": same,
                                           "equals_built_path_and_query": response.location == executor_pq})
                 self.step(response)
@@ -727,7 +735,12 @@ class Ceremony:
             if response.status in REDIRECT_STATUSES:
                 self.after_accepted(screen, options)
 
-        second = self.send("authorize", "GET", authorize_url, jar=self.jar)
+        second_url = authorize_url
+        if self.second_authorize_extra:  # harness mutation: not the request the login was bound to
+            pairs = parse_qsl(urlsplit(authorize_url).query, keep_blank_values=True)
+            pairs = [(k, self.second_authorize_extra.get(k, v)) for k, v in pairs]
+            second_url = authorize_url.split("?", 1)[0] + "?" + urlencode(pairs)
+        second = self.send("authorize", "GET", second_url, jar=self.jar)
         self.step(second)
         if second.status not in REDIRECT_STATUSES or second.location is None:
             raise Refused("second_authorize_" + ("html" if second.ctype == "text/html" else str(second.status)))
@@ -739,25 +752,34 @@ class Ceremony:
             raise Refused("error_callback" if "error" in query else "callback_without_code")
         self.callback_record = {"state_matches": query.get("state") == self.state,
                                 "iss_present": "iss" in query, "iss_matches_issuer": query.get("iss") == ISSUER,
-                                "query_keys": sorted(query), "fetched": False}
+                                "query_keys": sorted(query)}
         if query.get("state") != self.state:
             raise Refused("callback_state_mismatch")
         return query
 
     def derive(self, first, authorize_url, authorize_pq):
         """Spec decision 1 step 2: the slug from the first Location, checked in order."""
-        if first.status not in REDIRECT_STATUSES or first.location is None:
+        # As Alkion: any 3xx to the callback is refused (silent issuance or an error
+        # callback); otherwise only a 302 goes on to the checks.
+        if first.status in REDIRECT_STATUSES and first.location is not None:
+            if is_callback(urljoin(authorize_url, first.location)):
+                self.step(first)
+                query = dict(parse_qsl(urlsplit(urljoin(authorize_url, first.location)).query, keep_blank_values=True))
+                raise Refused("error_callback_on_first_authorize" if "error" in query else "callback_on_first_authorize")
+        if first.status != 302 or first.location is None:
             self.step(first)
-            raise Unsupported("first_authorize_" + ("html" if first.ctype == "text/html" else str(first.status)))
+            html = first.ctype == "text/html" and first.status not in REDIRECT_STATUSES
+            raise Unsupported("first_authorize_" + ("html" if html else str(first.status)))
+        if any(c in first.location for c in "\\#") or any(ord(c) < 0x20 or ord(c) == 0x7F for c in first.location):
+            # As Alkion, before resolving: a backslash or a fragment is never a flow URL.
+            # Control characters too: urlsplit would silently drop tab, CR and LF.
+            self.step(first)
+            raise Unsupported("location_check:path")
         location = urljoin(authorize_url, first.location)  # 1. resolve
-        if is_callback(location):
-            self.step(first)
-            query = dict(parse_qsl(urlsplit(location).query, keep_blank_values=True))
-            raise Refused("error_callback_on_first_authorize" if "error" in query else "callback_on_first_authorize")
         checks = {}
         checks["origin"] = origin_of(location) == ISSUER_ORIGIN  # 2. origin
         parts = urlsplit(location)
-        match = SLUG_PATH.match(parts.path)  # 3. raw path
+        match = SLUG_PATH.fullmatch(parts.path)  # 3. raw path
         checks["path"] = bool(match)
         q = parts.query
         pairs = parse_qsl(q, keep_blank_values=True)
@@ -895,6 +917,10 @@ SETS = {
     "query-dropped-from-code-post": lambda: run_set(
         "query-dropped-from-code-post", "nat-query-b",
         [RIGHT_CREDENTIALS, ("code", "right", {"drop_query": "rest"})], harness=AFTER),
+    # The second authorize changed (another `state`): not the request the login was bound
+    # to, so the server answers with its HTML denial; the client maps that to refused.
+    "second-authorize-mutated": lambda: run_set("second-authorize-mutated", "nat-mutated", [RIGHT_CREDENTIALS, RIGHT_CODE],
+                                                second_authorize_extra={"state": "mutated-state"}, harness=AFTER),
     "replays": lambda: run_set("replays", "nat-replay", [RIGHT_CREDENTIALS, RIGHT_CODE], code_replay=True,
                                harness=("authorize_replay", "silent_new_request")),
     # First-authorize variants the server can be asked for: what reaches the client.

@@ -30,6 +30,8 @@ AUTH_IMAGE_ID=${AUTH_IMAGE_ID:-sha256:a662172cf4530a83982dfdea9ce5e41aebb66b9d7a
 STATE=${T4_STATE:?private state directory required}
 [[ -d "$STATE" && ! -L "$STATE" && "$(stat -c %a "$STATE")" == 700 ]] || { echo "T4_STATE must be a private 0700 directory" >&2; exit 2; }
 OUT=${NATIVE_OUT:-$STATE/native-results}
+# The reviewed probe: Alkion ff9d4d86, `dart compile exe tool/animus_native_signin_probe.dart`.
+PROBE_SHA256=${NATIVE_PROBE_SHA256:-f96e008681d6e3fd5b30874bb9145ea806a57458eea49a089df819466fe857ed}
 
 name() { cat "$STATE/nonce"; }
 
@@ -80,21 +82,23 @@ probe() {
   local probe_bin=${NATIVE_PROBE:?NATIVE_PROBE: the compiled probe binary}
   check_image
   [[ -f "$probe_bin" && -f "$STATE/native-users.json" ]] || { echo "probe binary and native users required" >&2; exit 2; }
+  digest=$(sha256sum < "$probe_bin" | cut -d' ' -f1)
+  [[ "$digest" == "$PROBE_SHA256" ]] || { echo "probe binary sha256 mismatch" >&2; exit 2; }
   install -d -m 0700 "$OUT" "$OUT/probe"
   n=$(name)
   docker rm -f "$n-relay" >/dev/null 2>&1 || true
   docker run --rm --name "$n-relay" --network "$n" --network-alias wire-relay --user 1000:1000 --log-driver none \
-    --entrypoint python -v "$HERE:/t4n:ro" "$AUTH_IMAGE" -I /t4n/wire.py > "$OUT/probe/$pcase.wire.raw" &
+    --cap-drop ALL --security-opt no-new-privileges --entrypoint python -v "$HERE:/t4n:ro" "$AUTH_IMAGE" -I /t4n/wire.py > "$OUT/probe/$pcase.wire.raw" &
   relay=$!
   for _ in $(seq 60); do grep -q '"ready": true' "$OUT/probe/$pcase.wire.raw" 2>/dev/null && break; sleep 1; done
   python3 -I "$HERE/probe.py" input "$pcase" "$STATE/native-users.json" \
-    | docker run --rm -i --network "$n" --user 1000:1000 --log-driver none --entrypoint /probe \
+    | docker run --rm -i --network "$n" --user 1000:1000 --log-driver none --cap-drop ALL \
+        --security-opt no-new-privileges --entrypoint /probe \
         -v "$probe_bin:/probe:ro" "$AUTH_IMAGE" \
     | sed -n 's/^ALKIONPROBE //p' > "$OUT/probe/$pcase.probe.json" || true
   sleep 1
   docker rm -f "$n-relay" >/dev/null 2>&1 || true
   wait "$relay" 2>/dev/null || true
-  digest=$(sha256sum < "$probe_bin" | cut -d' ' -f1)
   python3 -I "$HERE/probe.py" summary "$pcase" "$OUT/probe" "$digest" "$HERE/happy.trace.json"
 }
 
@@ -130,11 +134,14 @@ case "${1:-}" in
       i=$((i + 1)); "$0" $step > "$steps/$(printf %02d $i)-${step// /-}.json"
     done
     # Over 300 s by waiting (the harness's own approach), in parallel with the rest.
+    slow=()
     for set in notice-over-300s over-300s-after-code over-300s-on-screen-1; do
       "$0" native "$set" > "$steps/10-native-$set.json" &
+      slow+=("$!")
     done
     "$0" native happy wrong-password wrong-code notice-outside-group no-device inactive unknown-user superuser \
-      query-dropped-code-post query-dropped-code-post-restored query-dropped-from-code-post replays > "$steps/11-native-forward.json"
+      query-dropped-code-post query-dropped-code-post-restored query-dropped-from-code-post second-authorize-mutated \
+      replays > "$steps/11-native-forward.json"
     "$0" native first-authorize-prompt-none first-authorize-no-prompt first-authorize-response-type-token \
       first-authorize-scope-without-openid first-authorize-plain-pkce first-authorize-response-mode-fragment \
       first-authorize-unregistered-redirect > "$steps/12-native-first-authorize.json"
@@ -142,22 +149,29 @@ case "${1:-}" in
     "$0" parked deactivated-after-code "$REDESIGN" seed deactivate:nat-deact-code > "$steps/14-parked-deactivated-after-code.json"
     "$0" probe happy > "$steps/15-probe-happy.json"
     "$0" probe wrong-password > "$steps/16-probe-wrong-password.json"
-    wait
+    for pid in "${slow[@]}"; do wait "$pid" || { echo '{"campaign": "stopped: a slow native set failed"}'; exit 1; }; done
     "$0" seed-native sessions > "$steps/17-native-sessions.json"
-    python3 -I "$HERE/redact.py" trace "$OUT/records/happy.json" "$HERE/happy.trace.json" > "$steps/18-trace-happy.json"
+    # Client traces (spec decision 10); each exits non-zero, and stops the campaign, when unequal.
+    python3 -I "$HERE/redact.py" trace "$HERE/happy.trace.json" "$OUT/records/happy.json" > "$steps/18a-trace-mimic-happy.json"
+    python3 -I "$HERE/redact.py" trace "$HERE/happy.trace.json" "$OUT/probe/happy.probe.json" > "$steps/18b-trace-probe-happy.json"
+    python3 -I "$HERE/redact.py" trace "$OUT/records/wrong-password.json" "$OUT/probe/wrong-password.probe.json" \
+      > "$steps/18c-trace-wrong-password-mimic-probe.json"
     "$0" drift forward > "$steps/19-drift-forward.json"
     # The rollback: the first Prompt ends native Connect (mimic and probe), drift PASS.
     "$0" apply rollback > "$steps/20-apply-rollback.json"
     "$0" drift rollback > "$steps/21-drift-rollback.json"
     "$0" native rollback-first-prompt > "$steps/22-native-rollback.json"
     "$0" probe rollback > "$steps/23-probe-rollback.json"
+    python3 -I "$HERE/redact.py" trace "$OUT/records/rollback-first-prompt.json" "$OUT/probe/rollback.probe.json" \
+      > "$steps/23b-trace-rollback-mimic-probe.json"
     # Forward again: 2 screens again, drift PASS with the same pins.
     "$0" apply forward > "$steps/24-apply-forward.json"
     "$0" drift forward > "$steps/25-drift-reforward.json"
     "$0" native reforward > "$steps/26-native-reforward.json"
+    python3 -I "$HERE/redact.py" trace "$HERE/happy.trace.json" "$OUT/records/reforward.json" > "$steps/26b-trace-mimic-reforward.json"
     "$0" seed-native sessions > "$steps/27-native-sessions.json"
-    python3 -I "$HERE/redact.py" summary "$OUT" > "$OUT/summary.json"
-    cat "$OUT/summary.json"
+    # Writes SHA256SUMS (every receipt so far) and summary.json; exits non-zero on a finding.
+    python3 -I "$HERE/redact.py" summary "$OUT"
     echo '{"campaign": "done"}' ;;
   down)
     n=$(cat "$STATE/nonce" 2>/dev/null || true)
@@ -168,6 +182,8 @@ case "${1:-}" in
     if [[ -n "$n" ]]; then
       left=$(( $(docker ps -a --filter "name=^$n-" --format '{{.Names}}' | wc -l) + $(docker network ls --filter "name=^$n\$" --format '{{.Name}}' | wc -l) ))
     fi
-    echo "{\"down\": true, \"native_users_removed\": $([[ -e "$STATE/native-users.json" ]] && echo false || echo true), \"harness_objects_left\": $left}" ;;
+    result="{\"down\": true, \"native_users_removed\": $([[ -e "$STATE/native-users.json" ]] && echo false || echo true), \"harness_objects_left\": $left}"
+    if [[ -d "$OUT" ]]; then printf '%s\n' "$result" > "$OUT/down.json"; fi  # after SHA256SUMS; hash it separately
+    echo "$result" ;;
   *) echo "usage: T4_STATE=dir $0 up|install|apply|seed|drift|seed-native|native|parked|probe|campaign|down" >&2; exit 2 ;;
 esac
