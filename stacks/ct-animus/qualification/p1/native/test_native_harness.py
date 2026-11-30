@@ -22,6 +22,8 @@ def load(name, file):
 
 native = load("t1_native", "native.py")
 redact = load("t1_redact", "redact.py")
+probe_helper = load("t4_probe", "probe.py")
+wire = load("t4_wire", "wire.py")
 
 AUTHORIZE_PQ = "/application/o/authorize/?" + urlencode([
     ("client_id", "alkion-lan"), ("redirect_uri", native.REDIRECT), ("response_type", "code"),
@@ -60,10 +62,15 @@ class IsolationTests(unittest.TestCase):
                           "docker network create", "--cap-add"):
             self.assertNotIn(forbidden, self.script)
         runs = re.findall(r"docker run [^\n]*", self.script)
-        self.assertEqual(len(runs), 1)
+        self.assertEqual(len(runs), 3)  # the mimic, the wire relay, the probe
         self.assertIn('docker run --rm --network "$(name)" --user 1000:1000 --log-driver none --entrypoint python', runs[0])
+        self.assertIn('docker run --rm --name "$n-relay" --network "$n" --network-alias wire-relay --user 1000:1000 '
+                      '--log-driver none', runs[1])
+        self.assertIn('docker run --rm -i --network "$n" --user 1000:1000 --log-driver none --entrypoint /probe', runs[2])
         mounts = re.findall(r'-v "([^"]+)"', self.script)
-        self.assertEqual(mounts, ["$HERE:/t4n:ro", "$STATE/native-users.json:/state/native-users.json:ro"])
+        self.assertEqual(mounts, ["$HERE:/t4n:ro", "$STATE/native-users.json:/state/native-users.json:ro",
+                                  "$STATE/signal:/signal:ro", "$HERE:/t4n:ro", "$probe_bin:/probe:ro"])
+        self.assertTrue(all(m.endswith(":ro") for m in mounts))
         self.assertIn('stat -c %a "$STATE")" == 700', self.script)
         self.assertIn("umask 077", self.script)
         self.assertIn('== "$AUTH_IMAGE_ID"', self.script)
@@ -77,11 +84,37 @@ class IsolationTests(unittest.TestCase):
         # The native seed goes through the same `ak shell` path, as code, not a new mount.
         self.assertIn('ak shell -c "$(cat "$HERE/seed_native.py")"', self.script)
 
-    def test_probe_is_a_t4_stub(self):
-        probe = re.search(r"\n  probe\)\n(.*?);;", self.script, re.S).group(1)
-        self.assertIn("plan T4", probe)
-        self.assertIn("exit 2", probe)
-        self.assertNotIn("docker", probe)
+    def test_probe_gets_credentials_only_on_stdin(self):
+        probe = re.search(r"\nprobe\(\) \{\n(.*?)\n\}\n", self.script, re.S).group(1)
+        self.assertIn('python3 -I "$HERE/probe.py" input "$pcase" "$STATE/native-users.json" \\\n    | docker run --rm -i',
+                      probe)
+        self.assertIn("check_image", probe)
+        self.assertIn('docker rm -f "$n-relay"', probe)
+        self.assertIn('docker rm -f "$n-relay"', self.script.split("  down)")[1])
+        source = (ROOT / "probe.py").read_text()
+        self.assertEqual(source.count("sys.stdout.write("), 1)  # the probe's stdin, piped by run.sh
+        self.assertEqual(re.findall(r"print\((.*)\)", source), ["json.dumps(result_line, sort_keys=True)"])
+        self.assertEqual(native.ISSUER, probe_helper.ISSUER)
+        self.assertEqual(native.REDIRECT, probe_helper.REDIRECT)
+
+    def test_wire_relay_logs_names_only(self):
+        source = (ROOT / "wire.py").read_text()
+        self.assertIn('UPSTREAM = ("auth-server", 9000)', source)
+        self.assertEqual(source.count("create_connection("), 1)
+        emitted = re.search(r'emit\(\{"conn": number, (.*?)\}\)', source, re.S).group(1)
+        for field in ('"kind": kind_of(target)', '"method": method', '"header_names": names', '"cookie": "cookie" in values'):
+            self.assertIn(field, emitted)
+        self.assertNotIn("target}", emitted)
+        self.assertNotIn("values[", emitted)
+        self.assertEqual(wire.kind_of("/application/o/token/"), "token")
+        self.assertEqual(wire.kind_of("/api/v3/flows/executor/x/?query=a"), "executor")
+        self.assertEqual(wire.kind_of("/application/o/c/.well-known/openid-configuration"), "discovery")
+
+    def test_trace_file_is_the_t2_happy_trace(self):
+        trace = json.loads((ROOT / "happy.trace.json").read_text())
+        self.assertEqual([t["kind"] for t in trace], ["authorize"] + ["executor"] * 6 + ["authorize"])
+        self.assertEqual(hashlib.sha256((ROOT / "happy.trace.json").read_bytes()).hexdigest(),
+                         "9d4a6ffc4d8b9d2eb7f2803a9cf251e58435be31dd16905d598ac32e0595cd1f")
 
     def test_redesign_files_are_the_pinned_2026_11_24_ones(self):
         readme = (P1 / "README.md").read_text()
@@ -148,6 +181,24 @@ class MimicTests(unittest.TestCase):
                          ("refused", "callback_on_first_authorize"))
         self.assertEqual(derive(response(location=native.REDIRECT + "?error=access_denied&state=st4te"))[1],
                          ("refused", "error_callback_on_first_authorize"))
+
+    def test_request_bound_is_the_revised_one(self):
+        self.assertEqual(native.MAX_REQUESTS_PER_ACTION, 12)
+        client = native.Client()
+        client.since_action = 12
+        with self.assertRaises(native.Unsupported):
+            client.send("executor", "GET", native.ISSUER_ORIGIN + "/x")
+        with self.assertRaises(native.Unsupported):
+            native.Client().send("executor", "GET", "http://elsewhere.test/x")
+
+    def test_harness_variants_are_marked(self):
+        for name in ("query-dropped-code-post", "query-dropped-code-post-restored", "query-dropped-from-code-post",
+                     "replays", "deactivated-after-password", "deactivated-after-code", "over-300s-after-code",
+                     "over-300s-on-screen-1", "unknown-user", "superuser"):
+            self.assertIn(name, native.SETS)
+        source = (ROOT / "native.py").read_text()
+        self.assertIn('self.send("harness-authorize", "GET", url, jar=jar)', source)
+        self.assertIn('self.client.send("token-replay", "POST"', source)
 
     def test_callback_matching(self):
         self.assertTrue(native.is_callback(native.REDIRECT + "?code=x"))

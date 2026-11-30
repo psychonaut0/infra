@@ -1,0 +1,156 @@
+[
+  {
+    "body_keys": [],
+    "header_names": [
+      "Accept",
+      "Origin",
+      "Referer",
+      "User-Agent"
+    ],
+    "kind": "authorize",
+    "method": "GET",
+    "path": "/application/o/authorize/",
+    "query_keys": [
+      "client_id",
+      "redirect_uri",
+      "response_type",
+      "scope",
+      "state",
+      "nonce",
+      "code_challenge",
+      "code_challenge_method",
+      "prompt"
+    ]
+  },
+  {
+    "body_keys": [],
+    "header_names": [
+      "Accept",
+      "Cookie",
+      "Origin",
+      "Referer",
+      "User-Agent"
+    ],
+    "kind": "executor",
+    "method": "GET",
+    "path": "/api/v3/flows/executor/{slug}/",
+    "query_keys": [
+      "query"
+    ]
+  },
+  {
+    "body_keys": [
+      "component",
+      "password",
+      "uid_field"
+    ],
+    "header_names": [
+      "Accept",
+      "Content-Type",
+      "Cookie",
+      "Origin",
+      "Referer",
+      "User-Agent"
+    ],
+    "kind": "executor",
+    "method": "POST",
+    "path": "/api/v3/flows/executor/{slug}/",
+    "query_keys": [
+      "query"
+    ]
+  },
+  {
+    "body_keys": [],
+    "header_names": [
+      "Accept",
+      "Cookie",
+      "Origin",
+      "Referer",
+      "User-Agent"
+    ],
+    "kind": "executor",
+    "method": "GET",
+    "path": "/api/v3/flows/executor/{slug}/",
+    "query_keys": [
+      "query"
+    ]
+  },
+  {
+    "body_keys": [
+      "code",
+      "component"
+    ],
+    "header_names": [
+      "Accept",
+      "Content-Type",
+      "Cookie",
+      "Origin",
+      "Referer",
+      "User-Agent"
+    ],
+    "kind": "executor",
+    "method": "POST",
+    "path": "/api/v3/flows/executor/{slug}/",
+    "query_keys": [
+      "query"
+    ]
+  },
+  {
+    "body_keys": [],
+    "header_names": [
+      "Accept",
+      "Cookie",
+      "Origin",
+      "Referer",
+      "User-Agent"
+    ],
+    "kind": "executor",
+    "method": "GET",
+    "path": "/api/v3/flows/executor/{slug}/",
+    "query_keys": [
+      "query"
+    ]
+  },
+  {
+    "body_keys": [],
+    "header_names": [
+      "Accept",
+      "Cookie",
+      "Origin",
+      "Referer",
+      "User-Agent",
+      "X-Authentik-CSRF"
+    ],
+    "kind": "executor",
+    "method": "GET",
+    "path": "/api/v3/flows/executor/{slug}/",
+    "query_keys": [
+      "query"
+    ]
+  },
+  {
+    "body_keys": [],
+    "header_names": [
+      "Accept",
+      "Cookie",
+      "Origin",
+      "Referer",
+      "User-Agent",
+      "X-Authentik-CSRF"
+    ],
+    "kind": "authorize",
+    "method": "GET",
+    "path": "/application/o/authorize/",
+    "query_keys": [
+      "client_id",
+      "redirect_uri",
+      "response_type",
+      "scope",
+      "state",
+      "nonce",
+      "code_challenge",
+      "code_challenge_method",
+      "prompt"
+    ]
+  }
+]

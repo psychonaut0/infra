@@ -29,6 +29,7 @@ and those keys carrying anything but a placeholder.
   redact.py split NATIVE_JSON OUTDIR   # raw/, records/, redacted/, gate/ per set; one JSON line
   redact.py gate REDACTED [--raw RAW]  # one JSON line
   redact.py summary OUTDIR             # re-gate every file, write SHA256SUMS; one JSON line
+  redact.py trace RECORDS TRACE_JSON   # the mimic's authorize/executor trace against the T2 file
 """
 import hashlib
 import json
@@ -67,7 +68,7 @@ ENUMS = {"flow_designation": {"authentication", "authorization", "enrollment", "
          "device_class": {"totp", "static", "webauthn", "duo", "sms", "email", "mobile"}}
 COMPONENT = re.compile(r"(ak-stage|xak-flow)-[a-z-]{1,48}")
 USER_FIELDS = {"username", "email", "upn"}
-KINDS = {"discovery", "authorize", "executor", "token", "jwks"}
+KINDS = {"discovery", "authorize", "executor", "token", "jwks", "harness-authorize", "token-replay"}
 REQUEST_HEADERS = {"Accept", "Content-Type", "Cookie", "Origin", "Referer", "User-Agent", "X-Authentik-CSRF"}
 BODY_KEYS = {"component", "uid_field", "password", "code", "grant_type", "redirect_uri", "client_id",
              "code_verifier"}
@@ -400,6 +401,19 @@ def summarize(outdir):
                       "sha256sums_sha256": sums_sha, "files_summed": len(lines)}, sort_keys=True))
 
 
+def compare_trace(records_path, trace_path):
+    """Spec decision 10: the Alkion trace (checked in as TRACE_JSON) must equal the
+    harness's native trace, compared on the client's own requests (authorize, executor)."""
+    trace = json.loads(Path(records_path).read_text()).get("trace", [])
+    mimic = [entry for entry in trace if entry.get("kind") in ("authorize", "executor")]
+    expected = json.loads(Path(trace_path).read_text())
+    first = next((i for i, (a, b) in enumerate(zip(mimic, expected)) if a != b), None)
+    print(json.dumps({"mimic_entries": len(mimic), "file_entries": len(expected), "equal": mimic == expected,
+                      "first_difference": first if mimic != expected else None,
+                      "trace_file_sha256": hashlib.sha256(Path(trace_path).read_bytes()).hexdigest()},
+                     sort_keys=True))
+
+
 if __name__ == "__main__":
     command = sys.argv[1] if len(sys.argv) > 1 else ""
     if command == "split" and len(sys.argv) == 4:
@@ -408,6 +422,8 @@ if __name__ == "__main__":
         text = Path(sys.argv[2]).read_text()
         raw = json.loads(Path(sys.argv[4]).read_text()) if len(sys.argv) == 5 and sys.argv[3] == "--raw" else {}
         print(json.dumps(gate(text, json.loads(text), raw_values(raw)), sort_keys=True))
+    elif command == "trace" and len(sys.argv) == 4:
+        compare_trace(sys.argv[2], sys.argv[3])
     elif command == "summary" and len(sys.argv) == 3:
         summarize(sys.argv[2])
     else:
