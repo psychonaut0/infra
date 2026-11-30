@@ -695,7 +695,12 @@ This section records plan task T4: the T1 harness promoted to the native qualifi
   - The only exemptions are allow-listed literals and public protocol names.
   - A failing capture's redacted file is deleted and `split` exits 1.
   - `gate` and `trace` exit 1 on a finding or an unequal trace, and the campaign stops.
-  - `summary` writes `SHA256SUMS` over every receipt, then `summary.json`; those two files are the only ones outside it.
+  - `summary` writes `SHA256SUMS` over every receipt written so far, then `summary.json`. Three files are outside `SHA256SUMS`:
+    - `SHA256SUMS` itself;
+    - `summary.json`, written after it and holding its hash;
+    - `down.json`, written later by `run.sh down`.
+
+    The receipts table below lists the hashes of all three.
 - `happy.trace.json` is the T2 trace file, copied unchanged from Alkion `ff9d4d86`.
 
 **Run** (infra `512745a`, clean tree, 2026-11-30 15:29–15:36 UTC):
@@ -720,6 +725,24 @@ This section records plan task T4: the T1 harness promoted to the native qualifi
 | `qualification/p1/native/wire.py` | `8b379921eea555bdb70a0c27afae317f6c09b69c6fc1a7c3046f8c6be8d5bd0a` |
 | `qualification/p1/native/probe.py` | `a714895760cb5e934c684e714ad9bb0d726d53d4519071c42439762a58d14504` |
 | `qualification/p1/native/happy.trace.json` | `9d4a6ffc4d8b9d2eb7f2803a9cf251e58435be31dd16905d598ac32e0595cd1f` |
+
+**After the run** (T4 re-check, 2026-11-30). The campaign-d receipts above were made at `512745a`, so they predate the commits below. The pinned hashes in the table differ from the branch head for `run.sh`, `native.py` and `redact.py`.
+- **`run.sh` (teardown).**
+  - `down` now removes every container on the harness network with `docker rm -f -v`. Campaign d's `down` removed the Postgres container without `-v`, before `redesign/run.sh down` could, and so orphaned its anonymous data volume. That one volume (created 15:29:00Z, a synthetic Authentik Postgres data directory) was verified by creation time and directory structure, then removed by name.
+  - `down` now records the volumes those containers mounted and counts any left in `harness_objects_left`.
+- **`run.sh` (other changes).**
+  - The mimic container also gets `--cap-drop ALL --security-opt no-new-privileges`.
+  - `native` removes its temporary file through an exit trap, also when `split` fails.
+- **`native.py`.** An `xak-flow-redirect` whose `to` is the callback is now `refused`, as in Alkion. The real server never sent one. The comments were also corrected.
+- **`redact.py`.** One comment changed.
+- **Not rerun.** The campaign was not rerun for these changes.
+- **Check at the head.** `run.sh up`, the forward apply, the happy set and `down` were rerun at the head. The result was a code with 0 gate findings, `{"harness_volumes_checked": 1, "harness_objects_left": 0}`, and no `p1g-*` container or network and no dangling anonymous volume afterwards.
+
+| File at the branch head | sha256 |
+| --- | --- |
+| `qualification/p1/native/native.py` | `4ffed1f01c27acd38caa084580877ec6a787dc5218027aaff472fa662d00228c` |
+| `qualification/p1/native/redact.py` | `d8dced67d21a8b4f8f17a3cea37979ecf6666e7e46e603354ca87116c0886cd4` |
+| `qualification/p1/native/run.sh` | `d9b7c622eb19c617899994b8283f7a6388eb3bd41faf0f9dadac7109059b6f63` |
 
 **Drift (N8).** Every check used the existing pins and passed:
 - `run.sh drift forward` before the native cases (04) and after them (19);
@@ -760,7 +783,7 @@ On the wire, each token POST of the probe's own exchange carried `User-Agent, Co
 | `query` dropped on the code POST only, put back by the harness on the next GET | Code: the executor stores `query` on every request, so the login request is bound again (a server fact, not client behaviour) |
 | Code replay at the token endpoint | 400, no tokens |
 | Authorize replay | Same jar: HTML 200 denial. Fresh jar: a new ceremony. A new request without `prompt` in the same jar: HTML 200 denial |
-| Second authorize with another `state` | The server issues the code. The proof binds `client_id`, `redirect_uri`, `code_challenge` and `code_challenge_method` (`alkion-lan.yaml:281,401`), not `state`, and the code is PKCE-bound. The client refuses the callback on its state check |
+| Second authorize with another `state` | The server issues the code. The proof binds `client_id`, `redirect_uri`, `code_challenge` and `code_challenge_method` (the login gate's label at `alkion-lan.yaml:715` and the application policy at `:401`), not `state`, and the code is PKCE-bound. The client refuses the callback on its state check |
 | Second authorize with another `code_challenge` | 302 into a new ceremony: the client ends `refused`. The original request then still gets its code, harness only |
 | First authorize with `prompt=none`, `response_type=token` or an unregistered redirect | HTML: `unsupported`, nothing sent |
 | First authorize with no `prompt`, `plain` PKCE, `response_mode=fragment` or scope without `openid` | The normal flow starts (closed on screen 1 here). That the application policy refuses these at the end is P1 B2, not rerun here |
