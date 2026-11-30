@@ -95,7 +95,7 @@ class IsolationTests(unittest.TestCase):
         self.assertIn("PROBE_SHA256=${NATIVE_PROBE_SHA256:-f96e008681d6e3fd5b30874bb9145ea806a57458eea49a089df819466fe857ed}",
                       self.script)
         self.assertIn('docker rm -f "$n-relay"', probe)
-        self.assertIn('docker rm -f "$n-relay"', self.script.split("  down)")[1])
+        self.assertIn('docker ps -aq --filter "network=$n" | xargs -r docker rm -f', self.script.split("  down)")[1])
         source = (ROOT / "probe.py").read_text()
         self.assertEqual(source.count("sys.stdout.write("), 1)  # the probe's stdin, piped by run.sh
         self.assertEqual(re.findall(r"print\((.*)\)", source), ["json.dumps(result_line, sort_keys=True)"])
@@ -146,6 +146,9 @@ class IsolationTests(unittest.TestCase):
         self.assertIn('python3 -I "$HERE/redact.py" summary "$OUT"\n', campaign)
         self.assertNotIn('summary.json"', campaign)
         self.assertIn('> "$OUT/down.json"', self.script)
+        down = self.script.split("  down)")[1]
+        self.assertIn('docker ps -aq --filter "network=$n" | xargs -r docker rm -f', down)
+        self.assertIn("trap 'for pid in", campaign)
 
     def test_redesign_files_are_the_pinned_2026_11_24_ones(self):
         readme = (P1 / "README.md").read_text()

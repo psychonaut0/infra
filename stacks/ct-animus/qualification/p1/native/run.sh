@@ -135,6 +135,8 @@ case "${1:-}" in
     done
     # Over 300 s by waiting (the harness's own approach), in parallel with the rest.
     slow=()
+    # A stopped campaign stops its background sets too (their containers go with `down`).
+    trap 'for pid in "${slow[@]}"; do kill "$pid" 2>/dev/null || true; done' EXIT
     for set in notice-over-300s over-300s-after-code over-300s-on-screen-1; do
       "$0" native "$set" > "$steps/10-native-$set.json" &
       slow+=("$!")
@@ -175,12 +177,18 @@ case "${1:-}" in
     echo '{"campaign": "done"}' ;;
   down)
     n=$(cat "$STATE/nonce" 2>/dev/null || true)
-    [[ -z "$n" ]] || docker rm -f "$n-relay" >/dev/null 2>&1 || true
+    if [[ -n "$n" ]]; then
+      # Every container on the harness network (the relay, and unnamed mimic or probe
+      # containers a stopped campaign left running), so the network can go too.
+      docker ps -aq --filter "network=$n" | xargs -r docker rm -f >/dev/null 2>&1 || true
+    fi
     "$REDESIGN" down > /dev/null
     rm -f "$STATE/native-users.json"
     left=0
     if [[ -n "$n" ]]; then
-      left=$(( $(docker ps -a --filter "name=^$n-" --format '{{.Names}}' | wc -l) + $(docker network ls --filter "name=^$n\$" --format '{{.Name}}' | wc -l) ))
+      left=$(( $(docker ps -a --filter "name=^$n-" --format '{{.Names}}' | wc -l) \
+             + $(docker ps -aq --filter "network=$n" 2>/dev/null | wc -l) \
+             + $(docker network ls --filter "name=^$n\$" --format '{{.Name}}' | wc -l) ))
     fi
     result="{\"down\": true, \"native_users_removed\": $([[ -e "$STATE/native-users.json" ]] && echo false || echo true), \"harness_objects_left\": $left}"
     if [[ -d "$OUT" ]]; then printf '%s\n' "$result" > "$OUT/down.json"; fi  # after SHA256SUMS; hash it separately
