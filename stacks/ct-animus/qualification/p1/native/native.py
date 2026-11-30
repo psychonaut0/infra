@@ -54,7 +54,7 @@ NOTICE = "Sign-in couldn't be completed. Go back to Alkion and tap Connect again
 
 WINDOW_SECONDS = 300.0
 MIN_LEFT_SECONDS = 5.0
-MAX_REQUESTS_PER_ACTION = 8
+MAX_REQUESTS_PER_ACTION = 12  # spec decision 1.7 as revised after T1 (8 measured, no headroom)
 REQUEST_TIMEOUT = 20
 BODY_LIMIT = 1 << 20
 MAX_COOKIES = 16
@@ -63,6 +63,8 @@ SLUG_PATH = re.compile(r"^/if/flow/([A-Za-z0-9_-]{1,64})/$")
 SAFE_BYTES = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-~")
 MASKED_CODE = "masked-code"
 RETRY_PAUSE_SECONDS = 3
+GO = Path("/signal/go")
+PARK_LIMIT_SECONDS = 240
 REDIRECT_STATUSES = (301, 302, 303, 307, 308)
 
 
@@ -473,17 +475,31 @@ def validate_ok(data):
 
 
 class Ceremony:
-    """One Connect: `answers` are what the user types, in order; when they run out the
-    user closes the screen. `pause_before_code` holds the code back (seconds) and
-    `enforce_window=False` lets that late answer reach the server (capture only).
-    `retry_pause` is the time a person takes to answer a retry screen."""
+    """One Connect: `answers` are what the user types, in order, as (screen, user, which,
+    options); when they run out the user closes the screen. Options, all harness-only:
+    `pause_before` (seconds before submitting), `pause_after` (seconds after the answer was
+    accepted), `park_after` (after acceptance, wait for /signal/go while run.sh acts) and
+    `drop_query` ("post-strict": this POST without `query`, then the client's own checks;
+    "post": the same, but the harness puts `query` back on the next GET; "rest": this POST
+    and every later executor request without it). `enforce_window=False` lets a late answer reach the
+    server (capture only). `retry_pause` is the time a person takes to answer a retry
+    screen. `authorize_extra` changes the authorize parameters (None removes one).
+    `harness` lists extra authorize GETs that are evidence, never client behaviour:
+    "authorize_after" (after a failure, same jar), "authorize_replay" (after the code, same
+    jar and a fresh one) and "silent_new_request" (a new request without `prompt`, same jar).
+    `code_replay` sends the token POST a second time with the same code."""
 
-    def __init__(self, label, answers, pause_before_code=0, enforce_window=True, retry_pause=RETRY_PAUSE_SECONDS):
+    def __init__(self, label, answers, enforce_window=True, retry_pause=RETRY_PAUSE_SECONDS,
+                 authorize_extra=None, harness=(), code_replay=False):
         self.label = label
         self.retry_pause = retry_pause
         self.answers = list(answers)
-        self.pause_before_code = pause_before_code
         self.enforce_window = enforce_window
+        self.authorize_extra = authorize_extra or {}
+        self.harness = tuple(harness)
+        self.code_replay = code_replay
+        self.query_dropped = None
+        self.waits = []
         self.client = Client()
         self.jar = Jar(https=False)
         self.steps = []
@@ -519,12 +535,49 @@ class Ceremony:
             # for 1 s after the first failure (2, 4, ... after more), even for a right code.
             time.sleep(self.retry_pause)
         self.client.action()
-        if screen == "code" and self.pause_before_code:
-            time.sleep(self.pause_before_code)
-            self.pause_before_code = 0
+        options = answer[3]
+        if options.get("pause_before"):
+            time.sleep(options["pause_before"])
+            self.waits.append({"screen": screen, "pause_before_seconds": options["pause_before"]})
         if self.enforce_window and self.window.left() < MIN_LEFT_SECONDS:
             raise TimedOut("window")
         return answer
+
+    def after_accepted(self, screen, options):
+        if options.get("pause_after"):
+            time.sleep(options["pause_after"])
+            self.waits.append({"screen": screen, "pause_after_seconds": options["pause_after"]})
+        if options.get("park_after"):
+            before = not GO.exists()
+            started = time.time()
+            while not GO.exists() and time.time() - started < PARK_LIMIT_SECONDS:
+                time.sleep(1)
+            self.waits.append({"screen": screen, "parked_before_action": before, "released": GO.exists()})
+
+    def authorize_check(self, jar, url):
+        """A harness-only authorize GET: what the server gives this jar now. Never a client
+        step; its code, if any, is masked in the capture and never redeemed."""
+        self.client.action()
+        response = self.send("harness-authorize", "GET", url, jar=jar)
+        if response.status in REDIRECT_STATUSES and response.location is not None:
+            target = urljoin(url, response.location)
+            if is_callback(target):
+                query = dict(parse_qsl(urlsplit(target).query, keep_blank_values=True))
+                result = "code_issued" if "code" in query else "error_callback:" + str(query.get("error"))
+            elif urlsplit(target).path.startswith("/if/flow/"):
+                result = "new_ceremony"
+            else:
+                result = "redirect_other"
+        else:
+            result = ("html" if response.ctype == "text/html" else "other") + ":" + str(response.status)
+        return result
+
+    def authorize_url_new(self, prompt=None):
+        params = [("client_id", CLIENT_ID), ("redirect_uri", REDIRECT), ("response_type", "code"),
+                  ("scope", "openid profile offline_access"), ("state", secrets.token_urlsafe(16)),
+                  ("nonce", secrets.token_urlsafe(16)), ("code_challenge", pkce()[1]),
+                  ("code_challenge_method", "S256")] + ([("prompt", prompt)] if prompt else [])
+        return (self.meta.get("authorization_endpoint") or "") + "?" + urlencode(params)
 
     def send(self, kind, method, url, **kwargs):
         if kwargs.get("jar") is not None and kwargs["jar"].has("authentik_csrf"):
@@ -538,6 +591,19 @@ class Ceremony:
         except Ending as ending:
             outcome = {"kind": ending.kind, "reason": ending.reason}
             self.callback = None
+        checks = {}
+        try:
+            if getattr(self, "authorize_url", None):
+                if "authorize_after" in self.harness and outcome["kind"] != "code":
+                    checks["authorize_after_same_jar"] = self.authorize_check(self.jar, self.authorize_url)
+                if "authorize_replay" in self.harness and outcome["kind"] == "code":
+                    checks["authorize_replay_same_jar"] = self.authorize_check(self.jar, self.authorize_url)
+                    checks["authorize_replay_fresh_jar"] = self.authorize_check(Jar(), self.authorize_url)
+                if "silent_new_request" in self.harness and outcome["kind"] == "code":
+                    checks["silent_new_request_no_prompt_same_jar"] = self.authorize_check(
+                        self.jar, self.authorize_url_new(prompt=None))
+        except Ending as ending:
+            checks["harness_check_ended"] = ending.kind + ":" + ending.reason
         self.jar.clear()
         self.records = {
             "outcome": outcome,
@@ -556,6 +622,10 @@ class Ceremony:
             "cookie_header_by_request": [[k, sent] for k, sent in self.client.cookie_headers_sent],
             "client_window_enforced": self.enforce_window,
             "retry_pause_seconds": self.retry_pause,
+            "authorize_extra": sorted(self.authorize_extra),
+            "query_dropped": self.query_dropped,
+            "waits": self.waits,
+            "harness_checks": checks,
         }
         return self
 
@@ -577,7 +647,10 @@ class Ceremony:
                   ("scope", "openid profile offline_access"), ("state", self.state),
                   ("nonce", secrets.token_urlsafe(16)), ("code_challenge", challenge),
                   ("code_challenge_method", "S256"), ("prompt", "login")]
+        for key, value in self.authorize_extra.items():  # harness variants only
+            params = [(k, v) for k, v in params if k != key] + ([(key, value)] if value is not None else [])
         authorize_url = authorize_endpoint + "?" + urlencode(params)
+        self.authorize_url = authorize_url
         authorize_pq = path_query(authorize_url)
 
         first = self.send("authorize", "GET", authorize_url, jar=self.jar)
@@ -623,20 +696,36 @@ class Ceremony:
                 if not identification_ok(data, first_identification):
                     raise Unsupported("identification_shape")
                 first_identification = False
-                _, user, which = self.ask("credentials", errors)
+                screen = "credentials"
+                _, user, which, options = self.ask(screen, errors)
+                if which == "unknown":
+                    user = "nat-unknown-" + secrets.token_hex(4)
                 password = USERS[user]["password"] if which == "right" else "wrong-" + secrets.token_urlsafe(12)
                 body = {"component": component, "uid_field": user, "password": password}
                 del password
             elif component == "ak-stage-authenticator-validate":
                 if not validate_ok(data):
                     raise Unsupported("validate_shape")
-                _, user, which = self.ask("code", errors)
+                screen = "code"
+                _, user, which, options = self.ask(screen, errors)
                 body = {"component": component, "code": totp(user, wrong=which == "wrong")}
             else:
                 raise Unsupported("component:" + str(component))
             self.posts += 1
-            response = self.send("executor", "POST", executor_url, jar=self.jar, body=body)
+            target = executor_url
+            if options.get("drop_query"):  # harness mutation: `query` left off
+                self.query_dropped = options["drop_query"]
+                target = ISSUER_ORIGIN + EXECUTOR + SLUG_HOLDER["slug"] + "/"
+                if options["drop_query"] == "rest":
+                    executor_url, executor_pq = target, path_query(target)
+            response = self.send("executor", "POST", target, jar=self.jar, body=body)
             body.clear()
+            if (options.get("drop_query") == "post" and response.status in REDIRECT_STATUSES
+                    and response.location == path_query(target)):
+                self.step(response, {"query_dropped_redirect": True})
+                response = self.send("executor", "GET", executor_url, jar=self.jar)
+            if response.status in REDIRECT_STATUSES:
+                self.after_accepted(screen, options)
 
         second = self.send("authorize", "GET", authorize_url, jar=self.jar)
         self.step(second)
@@ -693,15 +782,25 @@ class Ceremony:
         if self.callback is None:
             return {"redeemed": False}
         self.client.action()
-        body = {"grant_type": "authorization_code", "code": self.callback["code"], "redirect_uri": REDIRECT,
-                "client_id": CLIENT_ID, "code_verifier": self.verifier}
+        form = lambda: {"grant_type": "authorization_code", "code": self.callback["code"], "redirect_uri": REDIRECT,
+                        "client_id": CLIENT_ID, "code_verifier": self.verifier}
         token_url = self.meta.get("token_endpoint") or ""
+        body = form()
         response = self.client.send("token", "POST", token_url, body=body, form=True, ceremony=False, keep_body=False)
         body.clear()
-        self.callback = None
         data = response.data if isinstance(response.data, dict) else {}
         result = {"status": response.status, "response_keys": sorted(data),
                   "cookie_header_sent": self.client.cookie_headers_sent[-1][1]}
+        if self.code_replay:  # harness: the same code again, single use at the token endpoint
+            body = form()
+            again = self.client.send("token-replay", "POST", token_url, body=body, form=True, ceremony=False,
+                                     keep_body=False)
+            body.clear()
+            again_data = again.data if isinstance(again.data, dict) else {}
+            result["code_replay"] = {"status": again.status, "response_keys": sorted(again_data),
+                                     "tokens_issued": any(k in again_data for k in ("access_token", "id_token"))}
+            again_data.clear()
+        self.callback = None
         if response.status != 200 or "id_token" not in data:
             result["redeemed"] = False
             return result
@@ -727,7 +826,7 @@ class Ceremony:
 
 def run_set(label, user, answers, **kwargs):
     SLUG_HOLDER.clear()
-    ceremony = Ceremony(label, [(kind, user, which) for kind, which in answers], **kwargs)
+    ceremony = Ceremony(label, [(a[0], user, a[1], a[2] if len(a) > 2 else {}) for a in answers], **kwargs)
     ceremony.run()
     token = ceremony.exchange(user)
     records = dict(ceremony.records)
@@ -744,22 +843,71 @@ def run_set(label, user, answers, **kwargs):
 
 RIGHT_CREDENTIALS = ("credentials", "right")
 RIGHT_CODE = ("code", "right")
+AFTER = ("authorize_after",)  # every refusal: does the same jar get a code afterwards?
+OVER = 305  # the server's 300 s limit, by waiting (the harness's time approach)
+
+
+def slow(label, user, answers):
+    """Alkion ends these itself first ("timed out", nothing sent); the client window is
+    off here only so the late answer reaches the server and its reply is captured."""
+    return run_set(label, user, answers, enforce_window=False, harness=AFTER)
+
+
 SETS = {
+    # T1 captures (fixtures in Alkion come from these shapes).
     "happy": lambda: run_set("happy", "nat-happy", [RIGHT_CREDENTIALS, RIGHT_CODE]),
     "wrong-password": lambda: run_set("wrong-password", "nat-retry-pw",
                                       [("credentials", "wrong"), RIGHT_CREDENTIALS, RIGHT_CODE]),
     "wrong-code": lambda: run_set("wrong-code", "nat-retry-code",
                                   [RIGHT_CREDENTIALS, ("code", "wrong"), RIGHT_CODE]),
-    "notice-outside-group": lambda: run_set("notice-outside-group", "nat-nogroup", [RIGHT_CREDENTIALS, RIGHT_CODE]),
-    # The server's 300 s limit, by waiting (the harness's time approach): the code is held
-    # back 305 s after the password was accepted. Alkion would end this itself first
-    # ("timed out", nothing sent); the client window is off here only to capture the server.
-    "notice-over-300s": lambda: run_set("notice-over-300s", "nat-slow", [RIGHT_CREDENTIALS, RIGHT_CODE],
-                                        pause_before_code=305, enforce_window=False),
-    "no-device": lambda: run_set("no-device", "nat-nodevice", [RIGHT_CREDENTIALS]),
-    "inactive": lambda: run_set("inactive", "nat-inactive", [RIGHT_CREDENTIALS]),
+    "notice-outside-group": lambda: run_set("notice-outside-group", "nat-nogroup", [RIGHT_CREDENTIALS, RIGHT_CODE],
+                                            harness=AFTER),
+    "notice-over-300s": lambda: slow("notice-over-300s", "nat-slow",
+                                     [RIGHT_CREDENTIALS, ("code", "right", {"pause_before": OVER})]),
+    "no-device": lambda: run_set("no-device", "nat-nodevice", [RIGHT_CREDENTIALS], harness=AFTER),
+    "inactive": lambda: run_set("inactive", "nat-inactive", [RIGHT_CREDENTIALS], harness=AFTER),
     "rollback-first-prompt": lambda: run_set("rollback-first-prompt", "nat-rollback", [RIGHT_CREDENTIALS, RIGHT_CODE]),
     "reforward": lambda: run_set("reforward", "nat-reforward", [RIGHT_CREDENTIALS, RIGHT_CODE]),
+    # T4: the rest of N4.
+    "unknown-user": lambda: run_set("unknown-user", "nat-unknown", [("credentials", "unknown")], harness=AFTER),
+    "superuser": lambda: run_set("superuser", "nat-admin", [RIGHT_CREDENTIALS, RIGHT_CODE], harness=AFTER),
+    "deactivated-after-password": lambda: run_set(
+        "deactivated-after-password", "nat-deact-pw",
+        [("credentials", "right", {"park_after": True}), RIGHT_CODE], harness=AFTER),
+    "deactivated-after-code": lambda: run_set(
+        "deactivated-after-code", "nat-deact-code",
+        [RIGHT_CREDENTIALS, ("code", "right", {"park_after": True})], harness=AFTER),
+    "over-300s-after-code": lambda: slow("over-300s-after-code", "nat-slow-code",
+                                         [RIGHT_CREDENTIALS, ("code", "right", {"pause_after": OVER})]),
+    "over-300s-on-screen-1": lambda: slow("over-300s-on-screen-1", "nat-slow-page",
+                                          [("credentials", "right", {"pause_before": OVER}), RIGHT_CODE]),
+    # `query` left off the code POST. As the client: the server's 302 then points at the
+    # query-less URL, which fails the same-URL check, so the ceremony ends there.
+    "query-dropped-code-post": lambda: run_set(
+        "query-dropped-code-post", "nat-query-c",
+        [RIGHT_CREDENTIALS, ("code", "right", {"drop_query": "post-strict"})], harness=AFTER),
+    # Server fact: the harness puts `query` back on the next GET; the executor stores it
+    # again on every request, so the login request is bound again.
+    "query-dropped-code-post-restored": lambda: run_set(
+        "query-dropped-code-post-restored", "nat-query-a",
+        [RIGHT_CREDENTIALS, ("code", "right", {"drop_query": "post"})], harness=AFTER + ("authorize_replay",)),
+    # `query` left off from the code POST on: the login is not bound to the request.
+    "query-dropped-from-code-post": lambda: run_set(
+        "query-dropped-from-code-post", "nat-query-b",
+        [RIGHT_CREDENTIALS, ("code", "right", {"drop_query": "rest"})], harness=AFTER),
+    "replays": lambda: run_set("replays", "nat-replay", [RIGHT_CREDENTIALS, RIGHT_CODE], code_replay=True,
+                               harness=("authorize_replay", "silent_new_request")),
+    # First-authorize variants the server can be asked for: what reaches the client.
+    **{"first-authorize-" + name: (lambda name=name, extra=extra: run_set(
+        "first-authorize-" + name, "nat-happy", [], authorize_extra=extra)) for name, extra in {
+        "prompt-none": {"prompt": "none"},
+        "no-prompt": {"prompt": None},
+        "response-type-token": {"response_type": "token"},
+        "scope-without-openid": {"scope": "profile"},
+        "plain-pkce": {"code_challenge_method": "plain"},
+        "response-mode-fragment": {"response_mode": "fragment"},
+        "unregistered-redirect": {"redirect_uri": REDIRECT + "/"},
+    }.items()},
 }
 
 if __name__ == "__main__":
