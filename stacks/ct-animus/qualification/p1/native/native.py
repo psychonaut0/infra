@@ -917,10 +917,17 @@ SETS = {
     "query-dropped-from-code-post": lambda: run_set(
         "query-dropped-from-code-post", "nat-query-b",
         [RIGHT_CREDENTIALS, ("code", "right", {"drop_query": "rest"})], harness=AFTER),
-    # The second authorize changed (another `state`): not the request the login was bound
-    # to, so the server answers with its HTML denial; the client maps that to refused.
-    "second-authorize-mutated": lambda: run_set("second-authorize-mutated", "nat-mutated", [RIGHT_CREDENTIALS, RIGHT_CODE],
-                                                second_authorize_extra={"state": "mutated-state"}, harness=AFTER),
+    # The second authorize changed. The login proof binds client_id, redirect_uri,
+    # code_challenge and code_challenge_method (blueprint alkion-lan.yaml:281,401), not
+    # `state`: another `state` still gets the (PKCE-bound) code, and the client refuses
+    # the callback on its own state check. Another code_challenge is not the bound request:
+    # the server's HTML denial, which the client maps to refused.
+    "second-authorize-mutated-state": lambda: run_set(
+        "second-authorize-mutated-state", "nat-mutated", [RIGHT_CREDENTIALS, RIGHT_CODE],
+        second_authorize_extra={"state": "mutated-state"}, harness=AFTER),
+    "second-authorize-mutated-challenge": lambda: run_set(
+        "second-authorize-mutated-challenge", "nat-mutated-b", [RIGHT_CREDENTIALS, RIGHT_CODE],
+        second_authorize_extra={"code_challenge": pkce()[1]}, harness=AFTER),
     "replays": lambda: run_set("replays", "nat-replay", [RIGHT_CREDENTIALS, RIGHT_CODE], code_replay=True,
                                harness=("authorize_replay", "silent_new_request")),
     # First-authorize variants the server can be asked for: what reaches the client.
