@@ -140,8 +140,8 @@ case "${1:-}" in
       slow+=("$!")
     done
     "$0" native happy wrong-password wrong-code notice-outside-group no-device inactive unknown-user superuser \
-      query-dropped-code-post query-dropped-code-post-restored query-dropped-from-code-post second-authorize-mutated \
-      replays > "$steps/11-native-forward.json"
+      query-dropped-code-post query-dropped-code-post-restored query-dropped-from-code-post \
+      second-authorize-mutated-state second-authorize-mutated-challenge replays > "$steps/11-native-forward.json"
     "$0" native first-authorize-prompt-none first-authorize-no-prompt first-authorize-response-type-token \
       first-authorize-scope-without-openid first-authorize-plain-pkce first-authorize-response-mode-fragment \
       first-authorize-unregistered-redirect > "$steps/12-native-first-authorize.json"
