@@ -63,13 +63,13 @@ class IsolationTests(unittest.TestCase):
             self.assertNotIn(forbidden, self.script)
         runs = re.findall(r"docker run [^\n]*", self.script)
         self.assertEqual(len(runs), 3)  # the mimic, the wire relay, the probe
-        self.assertIn('docker run --rm --network "$(name)" --user 1000:1000 --log-driver none --entrypoint python', runs[0])
+        self.assertIn('docker run --rm --network "$(name)" --user 1000:1000 --log-driver none --cap-drop ALL', runs[0])
         self.assertIn('docker run --rm --name "$n-relay" --network "$n" --network-alias wire-relay --user 1000:1000 '
                       '--log-driver none', runs[1])
         self.assertIn('docker run --rm -i --network "$n" --user 1000:1000 --log-driver none --cap-drop ALL', runs[2])
-        self.assertEqual(self.script.count("--cap-drop ALL"), 2)  # the relay and the probe
-        self.assertEqual(self.script.count("--security-opt no-new-privileges"), 2)
-        mounts = re.findall(r'-v "([^"]+)"', self.script)
+        self.assertEqual(self.script.count("--cap-drop ALL"), 3)  # the mimic, the relay and the probe
+        self.assertEqual(self.script.count("--security-opt no-new-privileges"), 3)
+        mounts = re.findall(r'-v "([^"]+:[^"]+)"', self.script)  # a mount has source:target
         self.assertEqual(mounts, ["$HERE:/t4n:ro", "$STATE/native-users.json:/state/native-users.json:ro",
                                   "$STATE/signal:/signal:ro", "$HERE:/t4n:ro", "$probe_bin:/probe:ro"])
         self.assertTrue(all(m.endswith(":ro") for m in mounts))
@@ -95,7 +95,7 @@ class IsolationTests(unittest.TestCase):
         self.assertIn("PROBE_SHA256=${NATIVE_PROBE_SHA256:-f96e008681d6e3fd5b30874bb9145ea806a57458eea49a089df819466fe857ed}",
                       self.script)
         self.assertIn('docker rm -f "$n-relay"', probe)
-        self.assertIn('docker ps -aq --filter "network=$n" | xargs -r docker rm -f', self.script.split("  down)")[1])
+        self.assertIn('docker rm -f -v "${ids[@]}"', self.script.split("  down)")[1])
         source = (ROOT / "probe.py").read_text()
         self.assertEqual(source.count("sys.stdout.write("), 1)  # the probe's stdin, piped by run.sh
         self.assertEqual(re.findall(r"print\((.*)\)", source), ["json.dumps(result_line, sort_keys=True)"])
@@ -147,7 +147,17 @@ class IsolationTests(unittest.TestCase):
         self.assertNotIn('summary.json"', campaign)
         self.assertIn('> "$OUT/down.json"', self.script)
         down = self.script.split("  down)")[1]
-        self.assertIn('docker ps -aq --filter "network=$n" | xargs -r docker rm -f', down)
+        # Every container on the network goes with its anonymous volumes (the Postgres data
+        # directory), and the named volumes they mounted are counted if any is left.
+        self.assertIn('mapfile -t ids < <(docker ps -aq --filter "network=$n")', down)
+        self.assertIn('docker rm -f -v "${ids[@]}"', down)
+        self.assertNotIn("xargs -r docker rm -f ", down)
+        self.assertIn('{{range .Mounts}}{{if eq .Type "volume"}}{{println .Name}}{{end}}{{end}}', down)
+        self.assertIn('if docker volume inspect "$volume" >/dev/null 2>&1; then left=$((left + 1)); fi', down)
+        self.assertLess(down.index('docker rm -f -v "${ids[@]}"'), down.index('"$REDESIGN" down'))
+        native_fn = re.search(r"\nnative\(\) \{\n(.*?)\n\}\n", self.script, re.S).group(1)
+        self.assertIn("""trap 'rm -f "$tmp"' EXIT""", native_fn)
+        self.assertLess(native_fn.index("trap"), native_fn.index("docker run"))
         self.assertIn("trap 'for pid in", campaign)
 
     def test_redesign_files_are_the_pinned_2026_11_24_ones(self):
@@ -221,6 +231,29 @@ class MimicTests(unittest.TestCase):
         source = (ROOT / "native.py").read_text()
         self.assertIn('same = response.status == 302 and response.location in (executor_pq, executor_url)', source)
         self.assertIn('raise Refused("callback_from_executor")', source)
+
+    def test_a_callback_in_a_flow_redirect_is_refused(self):
+        """Offline drive against a scripted server: discovery, the checked 302, then an
+        executor reply that is a flow redirect to the callback (n5)."""
+        ceremony = native.Ceremony("test", [])
+        native.SLUG_HOLDER.clear()
+
+        def fake_send(kind, method, url, **_):
+            ceremony.client.trace.append({"kind": kind, "method": method})
+            if kind == "discovery":
+                return native.Response(200, [], "application/json", {
+                    "issuer": native.ISSUER, "authorization_endpoint": native.ISSUER_ORIGIN + "/application/o/authorize/",
+                    "token_endpoint": native.ISSUER_ORIGIN + "/application/o/token/"}, 0)
+            if kind == "authorize":
+                pq = native.path_query(url)
+                return response(location="/if/flow/animus-lan-normal/?" + urlencode([("client_id", "alkion-lan"), ("next", pq)]))
+            return native.Response(200, [], "application/json", {
+                "component": "xak-flow-redirect", "final_redirect": True, "to": native.REDIRECT + "?code=x&state=y"}, 0)
+
+        ceremony.client.send = fake_send
+        with self.assertRaises(native.Refused) as raised:
+            ceremony.drive()
+        self.assertEqual(raised.exception.reason, "callback_in_flow_redirect")
 
     def test_first_authorize_other_replies(self):
         self.assertEqual(derive(response(200, ctype="text/html"))[1], ("unsupported", "first_authorize_html"))
