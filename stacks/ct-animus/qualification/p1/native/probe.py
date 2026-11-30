@@ -10,7 +10,10 @@
       Reads DIR/CASE.probe.json (the probe's ALKIONPROBE line) and DIR/CASE.wire.raw (the
       relay's T4WIRE lines), writes DIR/CASE.summary.json and prints it: the outcome,
       screens, POST count, the token report, the client trace slice against the T2 trace
-      file, and the server-side (wire) evidence for the token POST.
+      file, and the server-side (wire) evidence for the token POST of the probe's own
+      exchange (not the app's SDK exchange). Exits 1 when an invariant in `checks` fails:
+      exactly one token POST for a code (none otherwise), no Cookie on it on the wire,
+      wire and trace agree by kind, the happy trace equals the T2 file.
 """
 import hashlib
 import json
@@ -87,6 +90,18 @@ def summary(case, directory, probe_sha, trace_path):
             "chunked": sum(1 for w in wire if w["chunked"]),
         },
     }
+    # Invariants; any false one makes this command (and the campaign) fail.
+    code = result["outcome"] == "code"
+    token_trace = result["trace_requests_by_kind"].get("token", 0)
+    result["checks"] = {
+        "no_probe_error": result["probe_error"] is None,
+        "token_posts_match_outcome": (len(token_wire) == 1 and token_trace == 1) if code
+        else (len(token_wire) == 0 and token_trace == 0),
+        "redeemed_when_code": (result["token"] or {}).get("redeemed") is True if code else True,
+        "no_cookie_on_token_post": not result["wire"]["token_post_cookie_on_wire"],
+        "wire_matches_trace": result["wire"]["matches_trace_by_kind"],
+        "happy_trace_equals_t2_file": result["client_trace_equals_t2_happy_file"] is not False,
+    }
     text = json.dumps(result, sort_keys=True)
     path = directory / f"{case}.summary.json"
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -94,6 +109,8 @@ def summary(case, directory, probe_sha, trace_path):
         stream.write(text + "\n")
     result_line = dict(result, summary_sha256=hashlib.sha256((text + "\n").encode()).hexdigest())
     print(json.dumps(result_line, sort_keys=True))
+    if not all(result["checks"].values()):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

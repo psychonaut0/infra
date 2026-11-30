@@ -27,7 +27,7 @@ ACCOUNTS = {
     # T4: the rest of N4, the replays and the Dart probe (one account per ceremony: a TOTP
     # step is single-use)
     "nat-admin": (True, True, True, True), "nat-deact-pw": ELIGIBLE, "nat-deact-code": ELIGIBLE,
-    "nat-slow-code": ELIGIBLE, "nat-slow-page": ELIGIBLE, "nat-query-a": ELIGIBLE, "nat-query-b": ELIGIBLE, "nat-query-c": ELIGIBLE,
+    "nat-slow-code": ELIGIBLE, "nat-slow-page": ELIGIBLE, "nat-query-a": ELIGIBLE, "nat-query-b": ELIGIBLE, "nat-query-c": ELIGIBLE, "nat-mutated": ELIGIBLE,
     "nat-replay": ELIGIBLE, "nat-probe-happy": ELIGIBLE, "nat-probe-retry": ELIGIBLE, "nat-probe-rollback": ELIGIBLE,
 }
 
