@@ -1,5 +1,17 @@
 # Animus coherent backup — source tooling, commissioning pending
 
+> **What protects ct-animus today (2026-12-22):** not this tooling. By the owner's decision the
+> guest is in the plain fleet backup until it moves to a VPS: `host-export.sh` on proxmoxmain
+> writes `animus.dump`, `authentik.dump` (both `pg_dump -Fc`) and `private-config.tar.gz`
+> (`.env`, `secrets/`, `/etc/animus-control`) to `/var/backup-export/ct-animus/`, and the nightly
+> restic snapshot carries them as `host-cfg-main/ct-animus/`. Writers are not stopped, the two
+> dumps are not taken at the same instant, the Authentik volumes and the API image are not
+> included, and a restore has not been rehearsed. The dumps carry no roles: the stack's own
+> `db/init-*.sh` create them from the restored `.env` on a fresh start. Restoring means: put the
+> private settings back, let both databases initialise empty with the API and Authentik stopped,
+> load each dump with `pg_restore`, then follow the Animus recovery procedure for a restore
+> (new generation, grants given again).
+
 This is the capture and bounded restore mechanism. Source tests do not
 qualify the owner installation, provider repair, old-host fencing, client recovery,
 key custody, alerts or an encrypted off-host copy. Nothing here opens recovery.
