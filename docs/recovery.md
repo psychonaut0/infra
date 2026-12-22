@@ -56,6 +56,7 @@ Inside `/recovery` you will find two trees mirroring what was backed up:
   - `immich-postgres.sql.gz` — Immich DB dump
   - `pve-main/`, `pve-node/` — `/etc/pve/` from each node
   - `host-cfg-main/`, `host-cfg-node/` — host-level config (fstab, systemd, SSH)
+  - `host-cfg-main/ct-animus/` — Animus and Authentik database dumps plus private settings (see `stacks/ct-animus/backup/README.md`)
 
 ## Phase 3 — Recreate bulk storage on proxmoxmain
 
