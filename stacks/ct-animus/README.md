@@ -23,7 +23,7 @@ Verified against upstream on 2026-10-30:
 | --- | --- |
 | Authentik | Operator input `AUTH_IMAGE` plus `AUTH_IMAGE_ID`: a privately loaded `local/animus-auth:<tag>` image recorded by image ID, like the API, and never pulled. The upstream base is `2026.8.5`, OCI index `sha256:602227a86455d6772e3d16b7d852713c4f864f40df5df894abd1285bb53979a5`; which reviewed build to load is an operator decision outside this repository. |
 | PostgreSQL | `17.11-bookworm`, OCI index `sha256:839fbb5a4942a7758dd93e18b42ea5649807491a0545b5eeeb8f0b8bb11857a5`; supported patch on existing major 17, replaces rehearsal `17.6`. |
-| API | Operator supplies a private `local/animus-api:sha-<revision>` tag, exact local image ID and archive checksum from the qualified non-root production build. |
+| API | Operator supplies a private `local/animus-api:sha-<revision>` tag, exact local image ID and archive checksum from the qualified non-root production build. The configured recovery profile `alkion-sync-v1` needs an image that supports it; `native-workout-v1` is the rollback profile. |
 
 Sources: [Authentik release notes](https://docs.goauthentik.io/releases/2026.8/),
 [official versioned Compose](https://goauthentik.io/version/2026.8/lifecycle/container/compose.yml),
@@ -44,6 +44,16 @@ leave the `commissioning` profile stopped. The static commissioning blueprint
 selects public client/application `alkion-lan`, its exact development callback and
 standard provider fields. Default flows, PKCE enforcement, recovery and any
 production registration remain unqualified; no admission follows from this file.
+
+Recovery profile `alkion-sync-v1` is configured; `native-workout-v1` remains
+accepted for rollback. Under `alkion-sync-v1` the API refuses to start without
+`HUB_ALKION_SYNC_SERVER_ID`, `HUB_ALKION_SYNC_SERVER_NAME` (from
+`ALKION_SYNC_SERVER_ID` and `ALKION_SYNC_SERVER_NAME` in `.env`),
+`HUB_ALKION_SYNC_OIDC_ISSUER` and `HUB_ALKION_SYNC_OIDC_CLIENT_ID`. Compose binds
+the last two to the `alkion-lan` provider; `check-config.py` checks the server ID
+and name rules and that issuer and client ID equal the registry provider.
+`native-workout-v1` ignores all four, so they stay set after a
+[rollback](ops/README.md#profile-change-and-rollback).
 
 ## Host reservation, offline creation and containment
 
