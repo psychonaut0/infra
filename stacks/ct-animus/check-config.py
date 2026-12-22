@@ -9,12 +9,16 @@ import re
 import stat
 import subprocess
 import tempfile
+import unicodedata
 import uuid
 
 ROOT = Path(__file__).resolve().parent
 CONTROL = Path("/etc/animus-control/recovery.env")
 PROFILE = "rs256-exact-issuer-singleton-client-audience-online-userinfo"
 POLICY_TARGET = "/run/animus/strong-auth-policy.json"
+# Same accepted names as backup/bundle.py RECOVERY_PROFILES; this script stays standalone.
+RECOVERY_PROFILES = ("native-workout-v1", "alkion-sync-v1")
+COMPOSE_PROFILE_LINE = "  HUB_RECOVERY_PROFILE: alkion-sync-v1\n"
 
 
 def require(ok, message):
@@ -69,6 +73,27 @@ def validate_strong_policy(services, values, synthetic=False):
                 "API and operator must bind the same configured strong-policy file read-only")
 
 
+def validate_alkion_sync_inputs(values):
+    # The API's alkion-sync-v1 startup rules, checked before Compose; native-workout-v1
+    # ignores them, so they stay required and set across a rollback.
+    require(re.fullmatch(r"[A-Za-z0-9._~-]{1,128}", values.get("ALKION_SYNC_SERVER_ID", "")),
+            "sync server ID must be 1-128 of A-Z a-z 0-9 . _ ~ -")
+    name = values.get("ALKION_SYNC_SERVER_NAME", "")
+    require(1 <= len(name) <= 200 and name.strip() == name
+            and not any(unicodedata.category(c) == "Cc" for c in name),
+            "sync server name must be 1-200 characters, no control characters or surrounding spaces")
+
+
+def validate_alkion_sync(environment, values, provider):
+    # Discovery may advertise only the single provider the API already trusts.
+    require(environment.get("HUB_ALKION_SYNC_SERVER_ID") == values["ALKION_SYNC_SERVER_ID"]
+            and environment.get("HUB_ALKION_SYNC_SERVER_NAME") == values["ALKION_SYNC_SERVER_NAME"],
+            "API sync server identity must equal the private .env values")
+    require(environment.get("HUB_ALKION_SYNC_OIDC_ISSUER") == provider["issuer"]
+            and environment.get("HUB_ALKION_SYNC_OIDC_CLIENT_ID") == provider["client_id"],
+            "API sync issuer and client ID must equal the registry provider")
+
+
 def validate_networks(config, values):
     # Databases stay on the internal bridge. Every other service, including the
     # operator CLI that verifies owner tokens online, has the API's provider path.
@@ -85,7 +110,8 @@ def validate_networks(config, values):
                     "API, operator CLI and Auth require the database network plus private-resolver egress")
 
 
-def validate(env_path, synthetic=False, inspect_image=False, recovery_path=CONTROL):
+def validate(env_path, synthetic=False, inspect_image=False, recovery_path=CONTROL, compose_profile=None):
+    require(compose_profile is None or synthetic, "compose profile override is self-test only")
     values = read_env(env_path)
     require(not any(key.startswith("HUB_RECOVERY_") for key in values),
             "recovery control must be external, never stack .env")
@@ -95,7 +121,7 @@ def validate(env_path, synthetic=False, inspect_image=False, recovery_path=CONTR
     recovery = read_env(recovery_path)
     require(set(recovery) == {"HUB_RECOVERY_MODE", "HUB_RECOVERY_PROFILE", "HUB_RECOVERY_GENERATION"}
             and recovery["HUB_RECOVERY_MODE"] == "enforced"
-            and recovery["HUB_RECOVERY_PROFILE"] == "native-workout-v1", "enforced native recovery control required")
+            and recovery["HUB_RECOVERY_PROFILE"] in RECOVERY_PROFILES, "enforced accepted recovery control required")
     generation = recovery["HUB_RECOVERY_GENERATION"]
     require(str(uuid.UUID(generation)) == generation and int(uuid.UUID(generation)) != 0,
             "canonical nonzero independent generation required")
@@ -122,6 +148,7 @@ def validate(env_path, synthetic=False, inspect_image=False, recovery_path=CONTR
     require(len(set(passwords)) == len(passwords), "database role secrets must be distinct")
     require(re.fullmatch(r"[0-9a-f]{128}", values["AUTHENTIK_SECRET_KEY"]),
             "Auth secret must be 128 lowercase hex characters")
+    validate_alkion_sync_inputs(values)
     # Avoid ambient shell variables overriding --env-file and leaking credentials
     # in Compose diagnostics. Only bounded generic failures reach stdout/stderr.
     clean_env = {key: os.environ[key] for key in ("PATH", "HOME", "LANG", "TMPDIR") if key in os.environ}
@@ -129,9 +156,14 @@ def validate(env_path, synthetic=False, inspect_image=False, recovery_path=CONTR
     compose_path = ROOT / "docker-compose.yml"
     temporary_compose = None
     if synthetic:
-        # Self-test uses a disposable control file, never creates host /etc state.
+        # Self-test uses a disposable control file, never creates host /etc state,
+        # and may swap the composed profile to exercise a rollback.
+        text = compose_path.read_text().replace(str(CONTROL), str(recovery_path))
+        if compose_profile is not None:
+            require(text.count(COMPOSE_PROFILE_LINE) == 1, "compose profile line not found")
+            text = text.replace(COMPOSE_PROFILE_LINE, f"  HUB_RECOVERY_PROFILE: {compose_profile}\n")
         temporary_compose = tempfile.NamedTemporaryFile(mode="w", suffix=".yaml")
-        temporary_compose.write(compose_path.read_text().replace(str(CONTROL), str(recovery_path)))
+        temporary_compose.write(text)
         temporary_compose.flush()
         compose_path = Path(temporary_compose.name)
     result = subprocess.run(["docker", "compose", "--project-directory", str(ROOT),
@@ -208,6 +240,7 @@ def validate(env_path, synthetic=False, inspect_image=False, recovery_path=CONTR
     require(provider["discovery_url"] == issuer + ".well-known/openid-configuration" and
             provider["jwks_uri"] == issuer + "jwks/" and
             provider["userinfo_endpoint"] == "http://" + hostname + "/application/o/userinfo/", "provider endpoint mismatch")
+    validate_alkion_sync(api["environment"], values, provider)
     if inspect_image:
         inspect_images(values, clean_env)
     print("PASS: secret-safe Compose, exact OIDC and shared strong-policy wiring (no proof/runtime qualification)")
@@ -241,17 +274,80 @@ def self_test():
                       API_IMAGE_ID="sha256:" + "b" * 64, AUTH_IMAGE="local/animus-auth:synthetic",
                       AUTH_IMAGE_ID="sha256:" + "c" * 64, OIDC_TRUST_FILE=str(registry), STRONG_AUTH_POLICY_FILE=str(policy),
                       APP_ADMIN_DB_PASSWORD="a" * 64, APP_RUNTIME_DB_PASSWORD="b" * 64,
-                      AUTH_ADMIN_DB_PASSWORD="c" * 64, AUTH_DB_PASSWORD="d" * 64, AUTHENTIK_SECRET_KEY="e" * 128)
+                      AUTH_ADMIN_DB_PASSWORD="c" * 64, AUTH_DB_PASSWORD="d" * 64, AUTHENTIK_SECRET_KEY="e" * 128,
+                      ALKION_SYNC_SERVER_ID="synthetic-server.1", ALKION_SYNC_SERVER_NAME="Synthetic Home Server")
         recovery_path = root / "recovery.env"
-        recovery_path.write_text("HUB_RECOVERY_MODE=enforced\nHUB_RECOVERY_PROFILE=native-workout-v1\n"
-                                 "HUB_RECOVERY_GENERATION=11111111-1111-4111-8111-111111111111\n")
-        recovery_path.chmod(0o600)
+        def control(profile):
+            recovery_path.write_text(f"HUB_RECOVERY_MODE=enforced\nHUB_RECOVERY_PROFILE={profile}\n"
+                                     "HUB_RECOVERY_GENERATION=11111111-1111-4111-8111-111111111111\n")
+            recovery_path.chmod(0o600)
+        control("alkion-sync-v1")
         env = root / ".env"
         def write():
             env.write_text("".join(f"{key}={value}\n" for key, value in values.items()))
             env.chmod(0o600)
         write()
         config = validate(env, synthetic=True, recovery_path=recovery_path)
+        require(config["services"]["api"]["environment"]["HUB_RECOVERY_PROFILE"] == "alkion-sync-v1",
+                "configured profile must be alkion-sync-v1")
+        def rejected_validate(compose_profile=None):
+            try:
+                validate(env, synthetic=True, recovery_path=recovery_path, compose_profile=compose_profile)
+            except (ValueError, KeyError):
+                return
+            raise ValueError("negative profile/sync case unexpectedly accepted")
+        # Rollback: native-workout-v1 in both the compose file and the control file.
+        control("native-workout-v1")
+        native = validate(env, synthetic=True, recovery_path=recovery_path, compose_profile="native-workout-v1")
+        require(native["services"]["api"]["environment"]["HUB_RECOVERY_PROFILE"] == "native-workout-v1",
+                "rollback must compose native-workout-v1")
+        # Profile mismatch between compose and control, and an unknown profile in both.
+        rejected_validate()
+        control("alkion-sync-v1")
+        rejected_validate(compose_profile="native-workout-v1")
+        control("other-v1")
+        rejected_validate(compose_profile="other-v1")
+        control("alkion-sync-v1")
+        for key, invalid in (("ALKION_SYNC_SERVER_ID", "bad id"), ("ALKION_SYNC_SERVER_ID", "x" * 129),
+                             ("ALKION_SYNC_SERVER_ID", "bad/id"), ("ALKION_SYNC_SERVER_ID", None),
+                             ("ALKION_SYNC_SERVER_NAME", None), ("ALKION_SYNC_SERVER_NAME", " Leading space"),
+                             ("ALKION_SYNC_SERVER_NAME", "Trailing space "), ("ALKION_SYNC_SERVER_NAME", "Tab\tname"),
+                             ("ALKION_SYNC_SERVER_NAME", "n" * 201), ("ALKION_SYNC_SERVER_NAME", "Home #1")):
+            old = values.pop(key)
+            if invalid is not None:
+                values[key] = invalid
+            write()
+            rejected_validate()
+            values[key] = old
+        write()
+        validate(env, synthetic=True, recovery_path=recovery_path)
+        provider = json.loads(registry.read_text())["providers"][0]
+        api_environment = config["services"]["api"]["environment"]
+        validate_alkion_sync(api_environment, values, provider)
+        sync_faults = (("HUB_ALKION_SYNC_OIDC_ISSUER", provider["issuer"].rstrip("/")),
+                       ("HUB_ALKION_SYNC_OIDC_ISSUER", provider["issuer"].replace("http://", "https://")),
+                       ("HUB_ALKION_SYNC_OIDC_ISSUER", None), ("HUB_ALKION_SYNC_OIDC_CLIENT_ID", "other-client"),
+                       ("HUB_ALKION_SYNC_OIDC_CLIENT_ID", None), ("HUB_ALKION_SYNC_SERVER_ID", "other"),
+                       ("HUB_ALKION_SYNC_SERVER_NAME", None))
+        for key, value in sync_faults:
+            faulty = dict(api_environment)
+            faulty.pop(key)
+            if value is not None:
+                faulty[key] = value
+            try:
+                validate_alkion_sync(faulty, values, provider)
+            except ValueError:
+                pass
+            else:
+                raise ValueError("negative sync wiring case unexpectedly accepted")
+        try:
+            validate(env, synthetic=False, recovery_path=recovery_path, compose_profile="native-workout-v1")
+        except ValueError:
+            pass
+        else:
+            raise ValueError("production compose profile override unexpectedly accepted")
+        print(f"PASS: alkion-sync-v1 configured, native-workout-v1 rollback, profile mismatch/unknown, "
+              f"10 sync server input and {len(sync_faults)} sync wiring rejection cases")
         for key, invalid in (("CT_IPV4", "0.0.0.0"), ("API_IMAGE", "public/image:latest"),
                              ("APP_RUNTIME_DB_PASSWORD", values["APP_ADMIN_DB_PASSWORD"]),
                              ("AUTH_IMAGE", "ghcr.io/goauthentik/server:latest"), ("AUTH_IMAGE_ID", "sha256:latest"),

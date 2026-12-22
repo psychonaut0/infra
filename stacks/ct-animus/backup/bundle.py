@@ -14,6 +14,9 @@ REQUIRED = {'app.dump', 'app.globals.sql', 'auth.dump', 'auth.globals.sql',
             'auth-data.tar', 'auth-templates.tar', 'auth-certs.tar', 'private-config.tar'}
 HEX = re.compile(r'^[0-9a-f]{64}$')
 GENERATION_KEYS = {'HUB_RECOVERY_GENERATION', 'HUB_RECOVERY_GENERATION_FILE'}
+# Every accepted API recovery profile. The external control file selects one;
+# the API container must carry that same one.
+RECOVERY_PROFILES = ('native-workout-v1', 'alkion-sync-v1')
 
 
 def need(condition, reason):
@@ -127,7 +130,8 @@ def unpack(stream, destination):
     return verify(destination)
 
 
-def external_control(path):
+def external_control_values(path):
+    """Exact enforced control: mode, one accepted profile, canonical generation."""
     private_file(path)
     lines = path.read_text().splitlines()
     need(len(lines) == 3, 'exact fresh enforced external control required')
@@ -137,6 +141,16 @@ def external_control(path):
         need(separator and key not in values, 'invalid external control')
         values[key] = value
     need(set(values) == {'HUB_RECOVERY_MODE', 'HUB_RECOVERY_PROFILE', 'HUB_RECOVERY_GENERATION'}
-         and values['HUB_RECOVERY_MODE'] == 'enforced' and values['HUB_RECOVERY_PROFILE'] == 'native-workout-v1',
-         'enforced native profile required')
-    return canonical_uuid(values['HUB_RECOVERY_GENERATION'])
+         and values['HUB_RECOVERY_MODE'] == 'enforced' and values['HUB_RECOVERY_PROFILE'] in RECOVERY_PROFILES,
+         'enforced accepted recovery profile required')
+    canonical_uuid(values['HUB_RECOVERY_GENERATION'])
+    return values
+
+
+def external_control(path):
+    return external_control_values(path)['HUB_RECOVERY_GENERATION']
+
+
+def api_uses_control(api_environment, control_values):
+    """The API container must carry exactly the external enforced control."""
+    return all(api_environment.get(key) == value for key, value in control_values.items())

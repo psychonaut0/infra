@@ -32,8 +32,8 @@ def private(path, data):
     return path
 
 
-def control(path, generation=FRESH):
-    return private(path, 'HUB_RECOVERY_MODE=enforced\nHUB_RECOVERY_PROFILE=native-workout-v1\nHUB_RECOVERY_GENERATION=' + generation + '\n')
+def control(path, generation=FRESH, profile='native-workout-v1'):
+    return private(path, 'HUB_RECOVERY_MODE=enforced\nHUB_RECOVERY_PROFILE=' + profile + '\nHUB_RECOVERY_GENERATION=' + generation + '\n')
 
 
 def make_tar(path, members):
@@ -293,6 +293,47 @@ class CaptureTests(unittest.TestCase):
         self.assertNotIn(OLD.encode(), value)
         self.assertNotIn(b'HUB_RECOVERY_GENERATION', value)
         self.assertIn(b'AUTHENTIK_SECRET_KEY=synthetic', value)
+
+    def test_external_control_accepts_each_profile_and_rejects_unknown(self):
+        path = self.root / 'external.env'
+        for profile in bundle.RECOVERY_PROFILES:
+            with self.subTest(profile=profile):
+                control(path, profile=profile)
+                self.assertEqual(bundle.external_control(path), FRESH)
+                self.assertEqual(bundle.external_control_values(path)['HUB_RECOVERY_PROFILE'], profile)
+        self.assertEqual(set(bundle.RECOVERY_PROFILES), {'native-workout-v1', 'alkion-sync-v1'})
+        for profile in ('other-v1', '', 'alkion-sync-v1 ', 'Alkion-sync-v1'):
+            with self.subTest(profile=profile):
+                control(path, profile=profile)
+                with self.assertRaises(ValueError):
+                    bundle.external_control(path)
+
+    def test_capture_requires_api_profile_equal_to_external_control(self):
+        path = self.root / 'external.env'
+        def api(profile, generation=FRESH):
+            self.subject.containers['api']['Config'] = {'Env': [
+                'HUB_RECOVERY_MODE=enforced', 'HUB_RECOVERY_PROFILE=' + profile, 'HUB_RECOVERY_GENERATION=' + generation]}
+        reached = AssertionError('gate reached')
+        with patch.object(self.subject, 'identify'), patch.object(capture.lifecycle, 'gate', side_effect=reached):
+            for control_profile in bundle.RECOVERY_PROFILES:
+                control(path, profile=control_profile)
+                for api_profile in bundle.RECOVERY_PROFILES:
+                    with self.subTest(control=control_profile, api=api_profile):
+                        api(api_profile)
+                        if api_profile == control_profile:
+                            with self.assertRaises(AssertionError):
+                                self.subject.run()
+                        else:
+                            with self.assertRaisesRegex(ValueError, 'independently held'):
+                                self.subject.run()
+            control(path, profile='alkion-sync-v1')
+            api('alkion-sync-v1', OLD)
+            with self.assertRaisesRegex(ValueError, 'independently held'):
+                self.subject.run()
+            control(path, profile='other-v1')
+            api('other-v1')
+            with self.assertRaisesRegex(ValueError, 'accepted recovery profile'):
+                self.subject.run()
 
     def test_external_control_inside_source_tree_rejected(self):
         control(self.root / 'external.env')

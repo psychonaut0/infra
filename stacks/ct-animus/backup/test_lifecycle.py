@@ -44,8 +44,8 @@ class LifecycleTests(unittest.TestCase):
                 'HostConfig': {'RestartPolicy': {'Name': 'no', 'MaximumRetryCount': 0}},
                 'State': {'Running': False, 'StartedAt': '2026-11-03T12:00:00Z', 'Health': {'Status': 'healthy'}}}
 
-    def write_control(self, generation):
-        self.control.write_text('HUB_RECOVERY_MODE=enforced\nHUB_RECOVERY_PROFILE=native-workout-v1\n'
+    def write_control(self, generation, profile='native-workout-v1'):
+        self.control.write_text('HUB_RECOVERY_MODE=enforced\nHUB_RECOVERY_PROFILE=' + profile + '\n'
                                 'HUB_RECOVERY_GENERATION=' + generation + '\n')
         self.control.chmod(0o600)
 
@@ -71,6 +71,26 @@ class LifecycleTests(unittest.TestCase):
         self.control.unlink()
         with self.assertRaises(OSError):
             self.gate()
+
+    def set_api_profile(self, profile):
+        self.items['api']['Config']['Env'][1] = 'HUB_RECOVERY_PROFILE=' + profile
+
+    def test_alkion_profile_and_native_rollback_pass_when_api_matches_control(self):
+        for profile in ('alkion-sync-v1', 'native-workout-v1'):
+            with self.subTest(profile=profile):
+                self.write_control(G, profile)
+                self.set_api_profile(profile)
+                self.assertEqual(self.gate(), G)
+
+    def test_api_profile_must_equal_control_and_unknown_profile_denies(self):
+        for control_profile, api_profile in (('alkion-sync-v1', 'native-workout-v1'),
+                                             ('native-workout-v1', 'alkion-sync-v1'),
+                                             ('other-v1', 'other-v1'), ('alkion-sync-v1', 'other-v1')):
+            with self.subTest(control=control_profile, api=api_profile):
+                self.write_control(G, control_profile)
+                self.set_api_profile(api_profile)
+                with self.assertRaises(ValueError):
+                    self.gate()
 
     def test_independent_holds_and_unsafe_policy_deny(self):
         for path in (self.startup, self.intent):

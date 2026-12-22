@@ -27,7 +27,14 @@ x-auth-env: &auth-env
 x-api-env: &api-env
   HUB_ADDR: 0.0.0.0:8095
   HUB_RECOVERY_MODE: enforced
-  HUB_RECOVERY_PROFILE: native-workout-v1
+  # One of native-workout-v1 or alkion-sync-v1; must equal the recovery control.
+  HUB_RECOVERY_PROFILE: alkion-sync-v1
+  # Required by alkion-sync-v1, ignored by native-workout-v1. Issuer and client
+  # must equal the single provider in the OIDC registry.
+  HUB_ALKION_SYNC_SERVER_ID: ${ALKION_SYNC_SERVER_ID:?private sync server ID required}
+  HUB_ALKION_SYNC_SERVER_NAME: ${ALKION_SYNC_SERVER_NAME:?private sync server display name required}
+  HUB_ALKION_SYNC_OIDC_ISSUER: http://${LOGIN_FQDN}/application/o/alkion-lan/
+  HUB_ALKION_SYNC_OIDC_CLIENT_ID: alkion-lan
   HUB_DATABASE_URL: postgres://animus_runtime:${APP_RUNTIME_DB_PASSWORD:?hex secret required}@app-postgres:5432/animus?sslmode=disable
   HUB_OIDC_TRUST_CONFIG: /run/animus/oidc-trust.json
   HUB_STRONG_AUTH_POLICY_FILE: /run/animus/strong-auth-policy.json

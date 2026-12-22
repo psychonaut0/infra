@@ -8,7 +8,7 @@ from pathlib import Path
 import subprocess
 import time
 
-from bundle import external_control, need
+from bundle import api_uses_control, external_control_values, need
 
 WRITERS = ('api', 'auth-server', 'auth-worker')
 STARTUP_HOLD = Path('/etc/animus-control/startup-hold')
@@ -51,17 +51,16 @@ def gate(control, database_status, *, api=None, expected_generation=None, startu
     stop_intent = STOP_INTENT if stop_intent is None else stop_intent
     need(not held(startup_hold), 'independent startup hold')
     need(allow_stop_intent or not held(stop_intent), 'durable stop requested')
-    generation = external_control(control)
+    control_values = external_control_values(control)
+    generation = control_values['HUB_RECOVERY_GENERATION']
     need(expected_generation is None or generation == expected_generation, 'external generation changed')
     state = database_status(generation)
     need(isinstance(state, dict) and set(state) == {'matched', 'state'}
          and state['matched'] is True and state['state'] in ('closed', 'open'),
          'database authority unavailable or mismatched')
     if api is not None:
-        values = environment(api)
-        need(values.get('HUB_RECOVERY_MODE') == 'enforced'
-             and values.get('HUB_RECOVERY_PROFILE') == 'native-workout-v1'
-             and values.get('HUB_RECOVERY_GENERATION') == generation, 'snapshotted API authority mismatch')
+        # Mode, profile and generation must each equal the external control.
+        need(api_uses_control(environment(api), control_values), 'snapshotted API authority mismatch')
     return generation
 
 
