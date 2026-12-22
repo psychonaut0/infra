@@ -587,8 +587,9 @@ Keep restoration closed if any identity, receipt, generation or client reconcili
 prerequisite is missing. No restore automation is supplied by this configuration.
 
 Checklist exceptions/pending work: API external health probes as above; Portainer
-agent deferred (no management Docker socket or port 9001); onboot remains disabled
-until restart/reboot qualification. Fleet release, deployed monitoring/alerts and
-coherent backups still require both repository and live integration. Only enable
-onboot/restart acceptance after the operator has verified them. No real-data opening
+agent deferred (no management Docker socket or port 9001); onboot was enabled by the
+owner on 2026-12-22 after one guest reboot started the stack unattended (not a
+qualification; a host reboot has not been tried). Fleet release, deployed monitoring/alerts and
+coherent backups still require both repository and live integration. Restart
+acceptance beyond that one reboot is still the operator's to verify. No real-data opening
 can follow from green Compose parsing or synthetic tests alone.

@@ -82,7 +82,9 @@ manually through the console; it refuses to overwrite an existing guard blindly.
 ## Persistence, verification and failure behavior
 
 `animus-ingress-guard.service` is enabled on each boot, after network-online and
-before SSH/Docker. It atomically applies only its own table and records normalized
+`networking.service` and before SSH/Docker. The guest's ifupdown has no wait-online
+service, so without the second ordering the apply check ran before `eth0` had its
+address, failed at every boot and kept SSH, Docker and the stack down. It atomically applies only its own table and records normalized
 kernel rules plus a configuration hash under `/run`. Every SSH/Docker service
 start requires the active guard; an additional ExecStartPre checks interface,
 configuration hash and exact ordered live rules. Docker also verifies after
