@@ -52,9 +52,14 @@ root-owned 0600, with exactly:
 
 ```
 HUB_RECOVERY_MODE=enforced
-HUB_RECOVERY_PROFILE=native-workout-v1
+HUB_RECOVERY_PROFILE=<alkion-sync-v1 or native-workout-v1>
 HUB_RECOVERY_GENERATION=<canonical nonzero lowercase UUID>
 ```
+
+The profile is one of those two names; `alkion-sync-v1` is configured. It must
+equal `HUB_RECOVERY_PROFILE` in `docker-compose.yml`: `check-config.py`, the
+lifecycle gate and capture refuse an API whose mode, profile or generation differs
+from this file.
 
 The API consumes its existing environment variable. Deployment must supply this
 external control independently, refuse a capture hold before `compose up`, and

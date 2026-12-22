@@ -16,7 +16,8 @@ import uuid
 
 sys.dont_write_bytecode = True
 
-from bundle import FORMAT, GENERATION_KEYS, external_control, inventory, need, private_file, safe_name, verify
+from bundle import (FORMAT, GENERATION_KEYS, api_uses_control, external_control_values, inventory, need,
+                    private_file, safe_name, verify)
 import lifecycle
 
 WRITERS = ('api', 'auth-server', 'auth-worker')
@@ -258,11 +259,10 @@ class Capture:
     def run(self):
         need(not lifecycle.held(self.hold), 'existing capture hold requires operator review')
         self.identify()
-        prior_generation = external_control(Path(self.c['external_control']))
+        prior_control = external_control_values(Path(self.c['external_control']))
+        prior_generation = prior_control['HUB_RECOVERY_GENERATION']
         api_environment = dict(item.split('=', 1) for item in self.containers['api']['Config']['Env'])
-        need(api_environment.get('HUB_RECOVERY_MODE') == 'enforced'
-             and api_environment.get('HUB_RECOVERY_PROFILE') == 'native-workout-v1'
-             and api_environment.get('HUB_RECOVERY_GENERATION') == prior_generation,
+        need(api_uses_control(api_environment, prior_control),
              'API must use this independently held enforced control')
         lifecycle.gate(Path(self.c['external_control']), lambda generation: lifecycle.database_status(self.containers, generation),
                        api=self.containers['api'], expected_generation=prior_generation)

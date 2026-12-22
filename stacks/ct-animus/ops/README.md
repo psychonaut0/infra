@@ -89,6 +89,24 @@ Qualify actual Docker restart and guest reboot with current, missing/stale G and
 holds before enabling CT auto-start. A hypervisor reboot is a separate event;
 no host-reboot qualification follows from the guest test.
 
+## Profile change and rollback
+
+`alkion-sync-v1` is configured; `native-workout-v1` is the rollback. To change
+profile, stop the unit, set the new name in BOTH `HUB_RECOVERY_PROFILE` of
+`docker-compose.yml` and `/etc/animus-control/recovery.env` (keep its generation),
+run `check-config.py`, then start the unit:
+
+```sh
+systemctl stop animus-stack.service
+python3 check-config.py --inspect-image
+systemctl start animus-stack.service
+```
+
+The four `HUB_ALKION_SYNC_*` settings and their `.env` keys may stay set:
+`native-workout-v1` ignores them. `check-config.py` refuses a profile that differs
+between the two files; if one is started anyway, the post-start gate drains the
+response owners and latches stop-intent.
+
 ## Alkion LAN drift check
 
 `check-alkion-lan-drift` is a read-only check of the `alkion-lan` Authentik
