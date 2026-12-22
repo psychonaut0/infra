@@ -1,7 +1,10 @@
 [Unit]
 Description=Animus guest ingress guard before Docker port DNAT
 Wants=network-online.target
-After=network-online.target
+# The guest uses ifupdown with no wait-online service, so network-online is
+# reached before eth0 has its address and the apply check fails at boot.
+# networking.service finishes only once the static address is set.
+After=network-online.target networking.service
 Before=docker.service ssh.service
 
 [Service]
