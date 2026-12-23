@@ -15,6 +15,7 @@ import re
 import subprocess
 import tempfile
 import time
+import zlib
 
 HERE = Path(__file__).resolve().parent
 PYTHON = 'python@sha256:9bbb8720ae0a24a6ca8dd678bfdf57818fe70caf54c52a53ec01d8db43405056'
@@ -176,9 +177,10 @@ class Stage:
         self.gate, self.tunnel = f'{self.project}-gate-1', f'{self.project}-tunnel-1'
         # The real file. Only names that belong to the real machine change, and the
         # tunnel program gets no way out: nothing here talks to Cloudflare.
+        bridge = f'br-{zlib.crc32(prefix.encode()):08x}'
         text = (HERE / 'docker-compose.yml').read_text()
         for old, new in (('name: ct-animus-gate\n', f'name: {self.project}\n'), ('name: ct-animus_gate\n', f'name: {self.stack_net}\n'),
-                         ('br-animus-door', 'br-pa3-door'), ('br-animus-out', 'br-pa3-out'),
+                         ('br-animus-door', bridge + 'd'), ('br-animus-out', bridge + 'o'),
                          ('  out:\n', '  out:\n    internal: true\n'), ('./Caddyfile', str(HERE / 'Caddyfile'))):
             assert text.count(old) == 1, old
             text = text.replace(old, new)

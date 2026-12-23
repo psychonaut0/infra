@@ -8,10 +8,12 @@ Use temporary HTTP `.lan` origins through the existing stock central Caddy and
 Pi-hole; existing Tailscale subnet routes can carry remote traffic. HTTP sends
 credentials/data unencrypted on the LAN. Use synthetic accounts and bytes only,
 except under the explicit owner-commissioning profile.
-Stable HTTPS names and any public ingress are deferred to a later phase.
+Public names over HTTPS come through [the door](#the-door-to-the-internet), a
+separate project that stays closed until the owner opens it.
 
 No source checkout or public image registry is needed on the CT. No Atlas,
-summary worker, purge, Redis, Docker socket, tunnel or legacy workload is included.
+summary worker, purge, Redis, Docker socket or legacy workload is included, and the
+tunnel is not part of this guarded stack.
 See the [scoped plan](../../docs/superpowers/plans/2026-10-30-ct-animus-private-hosting.md)
 and [new CT checklist](../../docs/new-ct-checklist.md).
 
@@ -50,7 +52,8 @@ accepted for rollback. Under `alkion-sync-v1` the API refuses to start without
 `HUB_ALKION_SYNC_SERVER_ID`, `HUB_ALKION_SYNC_SERVER_NAME` (from
 `ALKION_SYNC_SERVER_ID` and `ALKION_SYNC_SERVER_NAME` in `.env`),
 `HUB_ALKION_SYNC_OIDC_ISSUER` and `HUB_ALKION_SYNC_OIDC_CLIENT_ID`. Compose binds
-the last two to the `alkion-lan` provider; `check-config.py` checks the server ID
+the last two to the `alkion-lan` provider, at the old address unless
+`ALKION_SYNC_OIDC_ISSUER` names the public one; `check-config.py` checks the server ID
 and name rules and that issuer and client ID equal the registry provider.
 `native-workout-v1` ignores all four, so they stay set after a
 [rollback](ops/README.md#profile-change-and-rollback).
@@ -115,16 +118,19 @@ and build tools off the CT. No TUN or local Tailscale daemon is required.
    `openssl rand -hex 64` for the Auth secret. Never capture these outputs in
    evidence/logs. The API accepts a URL, so these passwords intentionally need no
    URL escaping. `.env` is not shell code: do not source it or export its contents.
-3. Create a private `secrets/` directory and exact OIDC registry from the example
+3. Create a private `secrets/` directory and two exact OIDC registries, one for the
+   API (`oidc-trust.json.example`; before the public address it is the same as the
+   other) and one for the operator commands (`oidc-trust.commands.json.example`),
    only after provider registration is agreed. On the CT, mode 0600 and owner
    `65532:65532` for the registry; parent directories must be traversable by that
    UID (for example 0750 with group 65532). The registry mount is read-only.
    Keep the provider's real signing keys and bootstrap/recovery credentials private.
    Separately deliver the actual privately qualified strong-auth policy as
-   `STRONG_AUTH_POLICY_FILE`, also owner `65532:65532` and mode 0600. API and
-   operator CLI must bind that SAME file read-only at
-   `/run/animus/strong-auth-policy.json` and select it with
-   `HUB_STRONG_AUTH_POLICY_FILE`. No API trust-policy content or production
+   `STRONG_AUTH_POLICY_FILE` and, for the commands, as
+   `COMMANDS_STRONG_AUTH_POLICY_FILE`, also owner `65532:65532` and mode 0600. Each
+   binds its own file read-only at `/run/animus/strong-auth-policy.json` and selects
+   it with `HUB_STRONG_AUTH_POLICY_FILE`. The two name the provider of their own
+   registry and otherwise carry the same policy ID, start and evidence hash. No API trust-policy content or production
    qualification receipt is supplied by this repository; actual policy/hash/
    not-before remain UNSET until private final P1 acceptance.
 4. Use `python3 check-config.py` for secret-safe validation; once the images are
@@ -132,9 +138,9 @@ and build tools off the CT. No TUN or local Tailscale daemon is required.
    image IDs with `docker image inspect` (and the API's non-root user). These never print the
    rendered Compose environment. Do not paste `/usr/local/lib/animus-backup/compose.py config`, container
    inspect output, bearer tokens or provider challenge logs into public records.
-   The strong-policy checks validate only regular/private file ownership and
-   matching read-only mount/environment structure in BOTH services. They do not
-   parse policy contents or qualify authentication. Supported private API/CLI
+   The strong-policy checks validate file ownership, mounts and that both files
+   belong to their registry and to each other. They do not
+   qualify authentication. Supported private API/CLI
    policy validation and actual recent strong-owner positive/negative evidence
    remain required before grants or opening; DNS/liveness preflight cannot replace them.
 
@@ -477,11 +483,12 @@ reports it as raw. Never re-add it with `infra dns add`.
 
 The names in the API trust registry, Authentik base URL and clients must match
 exactly. Central Caddy forwards only to those two allowlisted ports; the Authentik
-trusted-proxy setting is only the central Caddy IP `/32`. Review existing Caddy
+trusted-proxy setting is the central Caddy IP `/32` and the internal network with
+the gate, `GATE_SUBNET`. Review existing Caddy
 forwarding behavior and prove spoofed Host/proto/forwarding headers do not change
 the issuer or authorize a client. Do not broaden global `trusted_proxies` to make
 this work. Existing family service rules remain shared and require regression checks.
-There is no HTTPS listener/module, DNS-01 token, Cloudflare or public tunnel change.
+The `.lan` names have no HTTPS listener/module, DNS-01 token, Cloudflare or public tunnel.
 
 Containers receive the private resolver explicitly. Verify it resolves the same
 `.lan` issuer as client devices. Tailscale route acceptance does not configure DNS:
@@ -500,6 +507,122 @@ probe using the same Docker network/resolver, since the scratch API has no shell
 Prove central Caddy reaches both upstreams, an unrelated LAN client cannot reach
 8095/9000 directly, only intended admin/backup sources reach SSH, and no database
 port is reachable. Verify off-tailnet clients cannot reach the private origins.
+
+## The door to the internet
+
+`gate/` holds a project of its own, `ct-animus-gate`, with two containers and no data:
+
+```
+Cloudflare -> tunnel (cloudflared) -> gate (Caddy) -> api, or auth-server as auth-inside
+```
+
+- **The gate** decides what the internet reaches. Every open address and its methods
+  are written in `gate/Caddyfile`; anything else, and any odd spelling, is answered by
+  the gate and never arrives. It writes the forwarding headers itself, believes only
+  Cloudflare's client address and only from the tunnel program, and logs path and
+  result, never the part after the `?`.
+- **The tunnel program** reaches the gate, Cloudflare's tunnel servers and one public
+  name server. The firewall rule in `gate/door.py`, a table of its own next to the
+  guard in [`network/`](network/README.md), drops everything else, this machine and
+  the home network included. Its output isn't kept.
+- **Neither has a port on this machine.** `ct-animus_gate` belongs to this stack and
+  joins gate, API, operator commands and login. Only there is the login called
+  `auth-inside`. While the gate runs, that network can't be changed: close the door
+  before a change of `GATE_SUBNET`.
+
+### Open, close, look
+
+```sh
+/usr/local/lib/animus-door/door.py close    # also after a restart
+/usr/local/lib/animus-door/door.py open     # also after a restart
+/usr/local/lib/animus-door/door.py status   # one line; exit code 0 open, 3 closed, 1 neither
+```
+
+`close` needs neither Cloudflare nor working settings. It removes both containers and
+says CLOSED only after it has looked. The rule stays loaded; without the containers it
+does nothing. The other public services aren't touched.
+
+`open` checks the settings, then starts `animus-door.service`: first the rule, then the
+containers. An open door takes changed settings along. The unit looks at rule and
+containers every ten seconds. If one is missing it takes everything down and tries again
+after twenty seconds, for example while there is no internet. Never start the project
+with Compose by hand: the rule would be missing.
+
+### Private files
+
+All in `secrets/`, which the nightly copy takes completely.
+
+| File | What | Owner, mode |
+| --- | --- | --- |
+| `gate.env` | domain, two private ranges, public name server (`gate/gate.env.example`) | `root`, 0600 |
+| `tunnel-credentials.json` | the tunnel's credentials file from Cloudflare | `65532:65532`, 0600 |
+| `oidc-trust.json`, `strong-auth-policy.json` | the server's provider and policy | `65532:65532`, 0600 |
+| `oidc-trust.commands.json`, `strong-auth-policy.commands.json` | the operator commands' provider and policy, always the old address | `65532:65532`, 0600 |
+
+Create the tunnel as a locally managed one, with nothing set for it in Cloudflare's
+dashboard. `door.py` writes its settings from `gate/tunnel.yml`, the domain and the ID in
+the credentials file to `/run/animus-door/tunnel.yml` at each start.
+
+### Install or change
+
+The start tools and rules run from copies that belong to root, so a new copy of this
+folder changes nothing that the internet reaches until they are installed:
+
+```sh
+install -d -m 0755 /usr/local/lib/animus-door
+install -m 0755 gate/door.py /usr/local/lib/animus-door/
+install -m 0644 gate/docker-compose.yml gate/Caddyfile gate/tunnel.yml /usr/local/lib/animus-door/
+install -m 0644 gate/animus-door.service /etc/systemd/system/
+systemctl daemon-reload
+/usr/local/lib/animus-door/door.py check
+```
+
+These five files are all. The installed `bundle.py`, `compose.py` and `lifecycle.py`, the
+guard and the drift check don't change for the gate.
+
+To remove it: `close`, then
+
+```sh
+rm -r /etc/systemd/system/animus-door.service /usr/local/lib/animus-door /run/animus-door
+systemctl daemon-reload
+docker network rm ct-animus-gate_door ct-animus-gate_out
+nft delete table inet animus_tunnel
+```
+
+### The server's address
+
+`.env` and the files in `secrets/` say where the server lives. `check-config.py` accepts
+the old address, or the public one with everything that belongs to it, and refuses every
+mixture:
+
+| | Old address | Public address |
+| --- | --- | --- |
+| `HUB_PUBLIC_ORIGIN`, `ALKION_SYNC_OIDC_ISSUER` | absent | set |
+| `ACCOUNT_RETURN_ADDRESS` | absent, or set early for the login's setup | set |
+| server's registry and policy | `http://auth.lan/…` | `https://auth.<domain>/…`, with `identity_issuer` and `connect_to` |
+| commands' registry and policy | the same as the server's | still `http://auth.lan/…` |
+| strong policy | the placeholder in both | the real one in both |
+
+`HUB_OIDC_PRIVATE_HTTP_ORIGIN` keeps `http://auth.lan` in both cases, because people are
+recorded under that name. An extra setting of a provider is left out, never empty: the
+server refuses to start with an empty one. After a change of `ACCOUNT_RETURN_ADDRESS` the
+login's setup is applied once by hand, and the drift check shows the result.
+
+### Checks
+
+```sh
+python3 check-config.py --self-test
+gate/check-all.sh
+```
+
+The second runs the real gate, tunnel program and login in throw-away containers: every
+open address, more than two hundred closed ones, forged headers, two requests in one, the
+logs, the firewall rule with real packets, names that must not be asked outside. No root
+and no Cloudflare. What it can't show: the tunnel's connection, what Cloudflare changes on
+the way, and the rule on the real bridges.
+
+When a version changes, change its digest in `gate/docker-compose.yml` and run the checks
+before installing it.
 
 ## Owner-commissioning profile
 
@@ -528,8 +651,8 @@ source changes. Selecting the profile is a separate, owner-approved operator ste
   eligibility stays empty, no recovery flow is bound and nothing is seeded.
   Impersonation is a tenant setting that blueprints cannot manage. Disable it
   under System → Settings; the edge also refuses the impersonation action.
-- **Operator CLI provider path.** `migrate` joins `egress` with the private
-  resolver, exactly like `api`, because grant preparation and owner-token
+- **Operator CLI provider path.** `migrate` joins `egress` and `gate` with the
+  private resolver, exactly like `api`, because grant preparation and owner-token
   commands verify the token online. It still depends only on `app-postgres`, so
   `db migrate` never starts Auth. The databases stay internal-only, and
   `check-config.py` asserts this topology.

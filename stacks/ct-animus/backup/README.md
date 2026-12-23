@@ -10,7 +10,53 @@
 > `db/init-*.sh` create them from the restored `.env` on a fresh start. Restoring means: put the
 > private settings back, let both databases initialise empty with the API and Authentik stopped,
 > load each dump with `pg_restore`, then follow the Animus recovery procedure for a restore
-> (new generation, grants given again).
+> (new generation, grants given again). The whole order is
+> [below](#restore-from-the-nightly-copy).
+
+## Restore from the nightly copy
+
+The door stays closed until the last step, and nothing here needs the internet. The copy
+holds both databases, `.env` and all of `secrets/`, so also the settings of the gate and
+of the owner's commands. It doesn't hold the images, the stack's files or the installed
+tools: those come from their archives and this repository. Not rehearsed yet on a real copy.
+
+1. **Keep the old machine off.** Two servers with one identity must never run together. On
+   the new one install the stack, its tools and the gate's files, and keep the door shut:
+   `door.py status` says CLOSED. Create `/etc/animus-control/startup-hold`.
+2. **Settings.** Put `.env` and `secrets/` back with their owners and modes, and change what
+   is new, such as the machine's address. Leave the public address as it is.
+3. **A fresh recovery number.** Write a new UUID as `HUB_RECOVERY_GENERATION` to
+   `/etc/animus-control/recovery.env`. Never reuse the old one, also not the one in the
+   copy's `/etc/animus-control`. Then `check-config.py --inspect-image`.
+4. **Both databases.** Start only them, empty, with
+   `compose.py up -d app-postgres auth-postgres`: the first start makes the roles from
+   `.env`. Then load each dump with `pg_restore`, `animus.dump` as `animus_admin` and
+   `authentik.dump` as `postgres`.
+5. **`db recovery-prepare`** through `compose.py --profile operator run --rm migrate`, as a
+   restore (`never_opened: false`), with the fresh number and a manifest. The nightly copy
+   has none: list its files with their SHA-256 in one and keep it. The command needs no
+   sign-in. Until it has run, the guarded start refuses, because database and recovery
+   number disagree. It closes the database and ends every token, connected app and page
+   session.
+6. **Start while still closed.** Remove the startup hold and start `animus-stack.service`.
+   The server runs and gives no personal data to anyone.
+7. **The owner signs in at home,** at `http://auth.lan`, over the operator's way through the
+   Proxmox host. A sign-in on the public page is refused by the commands. They ask the login
+   directly inside this machine, so this works without internet.
+8. **Repair, review, open:** give the grants again, then `db recovery-review` with the
+   owner's fresh token, then `db recovery-open` with the repair record. The files they take
+   are described in the server's recovery guide.
+9. **Look:** the owner's data at home, and that the drift check passes. The login's keys and
+   setup are in its database; its files in `/data` are not in the copy.
+10. **The door last:** `door.py open`. The credentials of the tunnel are in the copy. The
+    phone signs in again, and scripts and apps get new access.
+
+## Coherent backup (not in use)
+
+`capture.py` isn't installed on the machine. It refuses to run while the gate is there: the
+gate's container is a foreign one in the stack's network `ct-animus_gate`, and `capture.py`
+allows none. Before it is used, it has to learn the gate, and `config_sources` needs the
+files in `secrets/`. Closing the door before a capture also satisfies it.
 
 This is the capture and bounded restore mechanism. Source tests do not
 qualify the owner installation, provider repair, old-host fencing, client recovery,

@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 import unittest
+import zlib
 from unittest import mock
 
 sys.dont_write_bytecode = True
@@ -26,6 +27,7 @@ HERE = Path(__file__).resolve().parent
 PREFIX = os.environ.get('CHECK_PREFIX', 'animus-door-check')
 RANGE = os.environ.get('CHECK_RANGE', '10.233.100')  # The first three numbers of a free private range.
 PYTHON = 'python@sha256:9bbb8720ae0a24a6ca8dd678bfdf57818fe70caf54c52a53ec01d8db43405056'
+BRIDGE = f'br-{zlib.crc32(PREFIX.encode()):08x}'
 TUNNEL = '11111111-1111-4111-8111-111111111111'
 GOOD = {'PUBLIC_DOMAIN': 'example.org', 'DOOR_SUBNET': f'{RANGE}.0/28', 'OUT_SUBNET': f'{RANGE}.16/28', 'PUBLIC_DNS_IPV4': '9.9.9.9'}
 
@@ -120,7 +122,7 @@ class Life(Base):
         self.root.chmod(0o755)
         text = (HERE / 'docker-compose.yml').read_text()
         for old, new in (('name: ct-animus-gate\n', f'name: {project}\n'), ('name: ct-animus_gate\n', f'name: {PREFIX}_gate\n'),
-                         ('br-animus-door', 'br-pa3d-door'), ('br-animus-out', 'br-pa3d-out'), ('  out:\n', '  out:\n    internal: true\n')):
+                         ('br-animus-door', BRIDGE + 'd'), ('br-animus-out', BRIDGE + 'o'), ('  out:\n', '  out:\n    internal: true\n')):
             self.assertEqual(text.count(old), 1, old)
             text = text.replace(old, new)
         self.real = text
@@ -133,7 +135,7 @@ class Life(Base):
             (self.files / name).write_text((HERE / name).read_text())
         door.HERE, door.STACK, door.RUNTIME, door.PROJECT = self.files, self.root, self.root / 'run', project
         door.NETWORKS = {'gate': {f'{PREFIX}_gate', f'{project}_door'}, 'tunnel': {f'{project}_door', f'{project}_out'}}
-        door.BRIDGES = {f'{project}_door': 'br-pa3d-door', f'{project}_out': 'br-pa3d-out'}
+        door.BRIDGES = {f'{project}_door': BRIDGE + 'd', f'{project}_out': BRIDGE + 'o'}
         settings = door.settings
         door.settings = lambda: settings(self.root, owners=False)
         self.enabled = self.active = False
