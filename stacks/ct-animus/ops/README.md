@@ -291,7 +291,10 @@ machine.
 ### What to do
 
 **Both `hub` entries.** Both red: the server or the machine is down; look at
-`systemctl status animus-stack.service` here. Only the public ones red: the way to it is
+`systemctl status animus-stack.service` and `docker ps -a` here. After a start the server
+waits up to three minutes for a slow login before it answers. If the unit is active and
+the `api` container has exited, the login took longer: `systemctl restart animus-stack.service`.
+Only the public ones red: the way to it is
 broken, or closed by you: `/usr/local/lib/animus-door/door.py status`, then the home line
 and Cloudflare's status. With the door closed, `hub public`, `login public` and the four
 closed paths are all told; plain HTTP stays green, because Cloudflare refuses it first.
