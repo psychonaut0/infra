@@ -135,6 +135,10 @@ class Report(unittest.TestCase):
         self.assertIn('PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout=20000', command)
         self.assertTrue(query.startswith('BEGIN READ ONLY;'))
         self.assertIn("action = 'login_failed' AND created > now() - interval '1 hour'", query)
+        # And the tries with names that no account has, which are no events.
+        self.assertIn("public.authentik_policies_reputation_reputation r", query)
+        self.assertIn("r.updated > now() - interval '1 hour'", query)
+        self.assertIn("upper(u.username) = upper(r.identifier)", query)
 
     def test_a_count_that_cannot_be_had_is_bad(self):
         for value in (None, OSError('no docker'), subprocess.TimeoutExpired('docker', 30), '', 'x', '1\n2'):

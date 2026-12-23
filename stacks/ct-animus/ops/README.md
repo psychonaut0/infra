@@ -270,7 +270,7 @@ sends a report every hour, in two entries. The message names the entry.
 | `closed: plain HTTP` | `http://hub.<domain>/healthz` gets 403 (Cloudflare's rule, else the gate) | the same |
 | `new notice: authentik`, `… Caddy`, `… cloudflared` | the newest security notice of the project is the one in the settings | the first look that sees another, 1 in 6 hours; then every day |
 | `notice list: authentik`, `… Caddy`, `… cloudflared` | that list can be read | 4 failed looks, 18 to 24 hours |
-| `failed sign-ins` | fewer than ten failed sign-ins in the last hour | the next report |
+| `failed sign-ins` | fewer than ten failed sign-ins in the last hour ([what counts](#hourly-report)) | the next report |
 | `report and setup check` | the report arrives, and the daily setup check passed | a failed check at the next report; a missing report 1 h 40 to 3 h 20 after the last |
 
 A redirect, a 5xx and no answer are failures of a closed place too. An alarm is told once,
@@ -333,7 +333,7 @@ here.
 
 | Entry and reason | What to do |
 | --- | --- |
-| `failed sign-ins`: `too many failed sign-ins` | Ten or more in the last hour. In Authentik's admin pages, Events, filter "Login Failed": from where, which name. Your own typing: it ends by itself. Somebody else: close the door. A refused **code** means that the password was right: change it at once. |
+| `failed sign-ins`: `too many failed sign-ins` | Ten or more in the last hour. From where, which name: in Authentik's admin pages, Events, filter "Login Failed", for wrong passwords and codes; names that no account has are not there, [list them](#names-without-an-account). Your own typing: it ends by itself. Somebody else: close the door. A refused **code** means that the password was right: change it at once. |
 | `failed sign-ins`: `the login's event list can't be read` | `docker ps`: is `ct-animus-auth-postgres-1` up and healthy? |
 | `report and setup check`: `the setup check failed` | `journalctl -u alkion-lan-drift.service -n 50` lists the differences. A change you don't know: close the door first. After the repair: `systemctl start alkion-lan-drift.service`. |
 | … `the setup check has not run`, `… older than 26 hours` | `systemctl status alkion-lan-drift.timer`, then start the service once. |
@@ -341,11 +341,30 @@ here.
 | … `the setup check is still running` | It takes seconds. `systemctl status alkion-lan-drift.service`. |
 | `report and setup check`, no reason: no report | This machine or `animus-report.timer` is off, ct-mgmt can't be reached, the token differs (the journal then says `HTTP 401`), or the monitor didn't take the other half. |
 
+#### Names without an account
+
+The sign-in page asks name and password together. There Authentik refuses a name that no
+account has without writing an event; it only notes the name and the address in its
+reputation table. This shows those of the last day, with the time of the first try (UTC):
+
+```sh
+docker exec -e PGOPTIONS='-c default_transaction_read_only=on' ct-animus-auth-postgres-1 psql -X -U authentik -d authentik -c "SELECT r.updated AS first_try, r.ip AS address, r.identifier AS name FROM authentik_policies_reputation_reputation r WHERE r.updated > now() - interval '1 day' AND NOT EXISTS (SELECT 1 FROM authentik_core_user u WHERE upper(u.username) = upper(r.identifier)) ORDER BY r.updated"
+```
+
 ## Hourly report
 
-`send-animus-report` counts the login's failed sign-ins of the last hour (wrong password,
-unknown name, wrong code) in Authentik's event list, read-only, and takes the last result
-of `alkion-lan-drift.service` from systemd. Under ten is good for the one entry, a passed
+`send-animus-report` counts the login's failed sign-ins of the last hour, read-only, in
+Authentik's database, and takes the last result of `alkion-lan-drift.service` from systemd.
+One number of two parts:
+
+- **every wrong password and wrong code** of an account, from the event list;
+- **every name without an account, once for each address** it comes from, in the hour of its
+  first try. The same name from the same address is not counted again until the login has
+  dropped its note, about a day after that first try; written in other letters it counts as
+  another name. So many guesses at many names raise the alarm, many at one unknown name
+  don't; none of them can get in.
+
+Under ten is good for the one entry, a passed
 check younger than 26 hours for the other; anything it can't find out is bad. The setup
 check's entry goes last, and only when the monitor took the other one: it alone waits for
 the report, so a missing report is one alarm. It sends no name, address or token, and the
