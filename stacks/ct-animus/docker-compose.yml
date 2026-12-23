@@ -21,7 +21,12 @@ x-auth-env: &auth-env
   AUTHENTIK_SECRET_KEY: ${AUTHENTIK_SECRET_KEY:?private unique secret required}
   AUTHENTIK_WEB__BASE_URL: http://${LOGIN_FQDN:?temporary LAN login hostname required}
   AUTHENTIK_LISTEN__HTTP: 0.0.0.0:9000
-  AUTHENTIK_LISTEN__TRUSTED_PROXY_CIDRS: ${PROXY_IPV4:?central proxy address required}/32
+  # Forwarding headers count from the home proxy, and from the internal network
+  # "gate", which holds only the gate, the API, its commands and this server.
+  AUTHENTIK_LISTEN__TRUSTED_PROXY_CIDRS: ${PROXY_IPV4:?central proxy address required}/32,${GATE_SUBNET:?private range of the gate network required}
+  # The server's return address after a sign-in on its pages. Unset: only the
+  # phone's two. After a change the login's setup is applied once by hand.
+  ANIMUS_ACCOUNT_RETURN_ADDRESS: ${ACCOUNT_RETURN_ADDRESS:-}
   AUTHENTIK_ERROR_REPORTING__ENABLED: "false"
   AUTHENTIK_DISABLE_UPDATE_CHECK: "true"
 x-api-env: &api-env
@@ -30,7 +35,8 @@ x-api-env: &api-env
   # One of native-workout-v1 or alkion-sync-v1; must equal the recovery control.
   HUB_RECOVERY_PROFILE: alkion-sync-v1
   # Required by alkion-sync-v1, ignored by native-workout-v1. Issuer and client
-  # must equal the single provider in the OIDC registry.
+  # must equal the single provider in the OIDC registry. This is the old address,
+  # which the operator commands always use; the API overrides it below.
   HUB_ALKION_SYNC_SERVER_ID: ${ALKION_SYNC_SERVER_ID:?private sync server ID required}
   HUB_ALKION_SYNC_SERVER_NAME: ${ALKION_SYNC_SERVER_NAME:?private sync server display name required}
   HUB_ALKION_SYNC_OIDC_ISSUER: http://${LOGIN_FQDN}/application/o/alkion-lan/
@@ -40,6 +46,7 @@ x-api-env: &api-env
   HUB_STRONG_AUTH_POLICY_FILE: /run/animus/strong-auth-policy.json
   # Requires the separately reviewed compatible API image; older images do not
   # support private HTTP. This opt-in is confined to the exact configured origin.
+  # It stays after the move to the public address: people are recorded under it.
   HUB_OIDC_PRIVATE_HTTP_ORIGIN: http://${LOGIN_FQDN}
   HUB_TRAINING_SUMMARY_READS_ENABLED: "false"
   HUB_TRAINING_SUMMARY_WORKERS_ENABLED: "false"
@@ -52,6 +59,14 @@ x-api-image: &api-image
   cap_drop: [ALL]
   security_opt: [no-new-privileges:true]
   logging: *logs
+x-provider-path: &provider-path
+  dns: ["${PRIVATE_DNS_IPV4}"]
+  # "auth-inside" must mean our login and nothing else, also while its container
+  # is gone. Only both lines together keep Docker from asking the name server at
+  # home for a name without dots.
+  dns_search: ["."]
+  dns_opt: ["ndots:1"]
+  networks: [database, egress, gate]
 services:
   app-postgres:
     <<: *postgres
@@ -85,7 +100,13 @@ services:
     environment: *auth-env
     ports: ["${CT_IPV4:?private CT interface required}:9000:9000"]
     dns: ["${PRIVATE_DNS_IPV4:?split DNS resolver required}"]
-    networks: [database, egress]
+    networks:
+      database:
+      egress:
+      # The API's direct way to the login, and the gate's. The name exists only on
+      # this network: on the others the login would not believe the headers.
+      gate:
+        aliases: [auth-inside]
     volumes: [auth-data:/data, auth-templates:/templates]
     shm_size: 512mb
     depends_on:
@@ -124,7 +145,9 @@ services:
       start_period: 90s
     logging: {driver: none}
   migrate:
-    <<: *api-image
+    # Owner-token commands verify the token online (discovery, JWKS, UserInfo at
+    # the login), so the operator CLI gets exactly the API's provider path.
+    <<: [*api-image, *provider-path]
     profiles: [operator]
     command: [db, migrate]
     environment:
@@ -132,26 +155,26 @@ services:
       HUB_DATABASE_URL: postgres://animus_admin:${APP_ADMIN_DB_PASSWORD}@app-postgres:5432/animus?sslmode=disable
     env_file: [/etc/animus-control/recovery.env]
     volumes:
-      - ${OIDC_TRUST_FILE}:/run/animus/oidc-trust.json:ro
-      - ${STRONG_AUTH_POLICY_FILE:?private qualified strong policy required}:/run/animus/strong-auth-policy.json:ro
+      # Files of their own: the owner's commands always take a sign-in at the old,
+      # private address, also when the API lives at the public one.
+      - ${COMMANDS_OIDC_TRUST_FILE:?private provider registry of the commands required}:/run/animus/oidc-trust.json:ro
+      - ${COMMANDS_STRONG_AUTH_POLICY_FILE:?private strong policy of the commands required}:/run/animus/strong-auth-policy.json:ro
       - /etc/animus-control/operations:/run/animus-operations
-    # Owner-token commands verify the token online (discovery, JWKS, UserInfo at
-    # the login origin), so the operator CLI gets exactly the API's provider path.
-    dns: ["${PRIVATE_DNS_IPV4}"]
-    networks: [database, egress]
     depends_on:
       app-postgres: {condition: service_healthy}
     restart: "no"
   api:
-    <<: *api-image
+    <<: [*api-image, *provider-path]
     profiles: [commissioning]
     restart: "no"
-    environment: *api-env
+    environment:
+      <<: *api-env
+      HUB_ALKION_SYNC_OIDC_ISSUER: ${ALKION_SYNC_OIDC_ISSUER:-http://${LOGIN_FQDN}/application/o/alkion-lan/}
+      # The address of the account pages. Unset: no pages, no tokens.
+      HUB_PUBLIC_ORIGIN: ${HUB_PUBLIC_ORIGIN:-}
     # Independently retained control, never restored from the stack/bundle.
     env_file: [/etc/animus-control/recovery.env]
     ports: ["${CT_IPV4}:8095:8095"]
-    dns: ["${PRIVATE_DNS_IPV4}"]
-    networks: [database, egress]
     volumes:
       - ${OIDC_TRUST_FILE:?private exact provider registry required}:/run/animus/oidc-trust.json:ro
       - ${STRONG_AUTH_POLICY_FILE:?private qualified strong policy required}:/run/animus/strong-auth-policy.json:ro
@@ -171,3 +194,14 @@ volumes:
 networks:
   database: {internal: true}
   egress:
+  # The gate of the project ct-animus-gate joins here. No address of this machine
+  # and no way out. While the gate is up, this network can't be changed.
+  gate:
+    name: ct-animus_gate
+    internal: true
+    driver_opts:
+      # The machine's guard lets Docker start only with bridges named br-*.
+      com.docker.network.bridge.name: br-animus-gate
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+    ipam:
+      config: [{subnet: "${GATE_SUBNET}"}]
