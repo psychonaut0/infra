@@ -292,6 +292,9 @@ machine.
 
 ### What to do
 
+`ct-animus` in the `ssh` lines is `root@192.168.3.20`. A computer that doesn't know the short name
+needs the long one.
+
 #### Close the door
 
 **At home, or on any computer that reaches the machine.** This is the real way, take it
