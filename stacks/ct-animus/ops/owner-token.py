@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The owner's sign-in for the owner's commands, as root on ct-animus (README.md, "The owner's token").
+"""The owner's sign-in for the owner's commands, as root on ct-animus (backup/README.md, restore, step 8).
 
     python3 ops/owner-token.py sign-in --out /etc/animus-control/operations/owner.token
     python3 ops/owner-token.py end /etc/animus-control/operations/owner.token

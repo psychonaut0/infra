@@ -57,6 +57,9 @@ Compose forms are supported:
 The second form runs schema migration only. Typed recovery commands can follow
 `migrate` as arguments, using reviewed files under `/run/animus-operations`, for
 example `db recovery-prepare --generation G --operation-file FILE --record FILE`.
+A refused command says why, in one line that begins with `REFUSED:`. A command that needs the
+owner's token gets it from `owner-token.py`, as in
+[step 8 of the restore](../backup/README.md#restore-from-the-nightly-copy).
 First adoption needs independently reviewed never-opened/unchanged-DB evidence
 and its sealed declaration. No script here creates that declaration or replaces
 an owner. A matching closed DB is valid boot authority and leaves personal routes
@@ -455,7 +458,7 @@ ssh ct-animus /usr/local/lib/animus-backup/compose.py --profile operator run --r
 ```
 
 It must print one line with `api_tokens`, `app_connections` and `page_sessions`; zeros are
-fine. No such line: nothing was ended, so leave the door closed.
+fine. No such line: nothing was ended, and `REFUSED:` says why, so leave the door closed.
 
 **5. Open the door:** `/usr/local/lib/animus-door/door.py open`, or
 `ssh ct-animus /usr/local/lib/animus-door/door.py open`. If you took the names away at
