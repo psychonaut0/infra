@@ -385,8 +385,8 @@ to pin; the last line is kept for the history):
 
 | File | sha512 |
 | --- | --- |
-| `blueprints/alkion-lan.yaml` (forward) | `f51d5d05690680d6a2c03ea5dda0f1a8cefad901eb1751ac502c840cdb4a815a139aa816b31334162d36ea6c8715f5d0f188b14be8f20cecdc6979298891b17c` |
-| `rollback/alkion-lan-20261223-rollback.yaml` | `24b8671628fdbcfc1462c4af31482653cc8a3a863c602b8e7d9648d6ebf3c20c1b60921a44003546b376555b220766b57944568d127632daaee70b6970490b20` |
+| `blueprints/alkion-lan.yaml` (forward) | `a7ff9e366a0e932dac322a9abe6c92bdffecbe19d9316eea86a0edd6da83f68d0f70fe4992121d30cb074461b3f45f0503c139cc6b750eb28909090f4deaec4d` |
+| `rollback/alkion-lan-20261223-rollback.yaml` | `a4c95fee09e3867fce94fc1d61fa098e91a3f56107b9f9367c5f89b7a6b3e7b9966e40d67180c289f02a86df1732a0e0bd30157338af5228aec18f2ad78865ad` |
 | `rollback/alkion-lan-20261123-rollback.yaml` | `d36b69bbda4c103b934f77859d4a52b7cb682a913503b7da5cd1a0a5fbeea6bf668c6da12976cf06e05579bb23d79023e842e1cdbe9a6cd58dab1baa84ff7ff2` |
 
 The T5 daily timer (root, from the stack directory on CT117, installed only with the
@@ -397,8 +397,8 @@ ops/check-alkion-lan-drift --db-container "$(docker compose ps -q auth-postgres)
   --setting-from "$(docker compose ps -q auth-server)" \
   --setting-from "$(docker compose ps -q auth-worker)" \
   --blueprint blueprints/alkion-lan.yaml \
-  --expect-sha512 f51d5d05690680d6a2c03ea5dda0f1a8cefad901eb1751ac502c840cdb4a815a139aa816b31334162d36ea6c8715f5d0f188b14be8f20cecdc6979298891b17c \
-  --expect-sha512 24b8671628fdbcfc1462c4af31482653cc8a3a863c602b8e7d9648d6ebf3c20c1b60921a44003546b376555b220766b57944568d127632daaee70b6970490b20
+  --expect-sha512 a7ff9e366a0e932dac322a9abe6c92bdffecbe19d9316eea86a0edd6da83f68d0f70fe4992121d30cb074461b3f45f0503c139cc6b750eb28909090f4deaec4d \
+  --expect-sha512 a4c95fee09e3867fce94fc1d61fa098e91a3f56107b9f9367c5f89b7a6b3e7b9966e40d67180c289f02a86df1732a0e0bd30157338af5228aec18f2ad78865ad
 ```
 
 Both pins stay in the unit so the check keeps passing after a reviewed rollback (the
@@ -830,12 +830,27 @@ The tables of the older campaigns above stay as they were recorded.
 
 - **Guess limit** (first lines of `animus-lan-entry-gate`). A sent form takes one of ten
   slots of its connection (an IPv4 address, an IPv6 /64, a mapped IPv4 address as IPv4)
-  with `cache.add`, the same insert on a primary key as the single-use rule, so any number
-  of forms at the same moment get ten slots. It comes before every other check of the rule,
+  with `cache.add`. Reading the slots and claiming one is a single step per connection,
+  under a PostgreSQL advisory lock in a short transaction, so any number of forms at the
+  same moment get ten slots. `cache.add` alone does not ensure that: it first deletes an
+  expired row and then inserts, so two forms could take the same slot when old ones had
+  just expired (a review found it: 20 to 26 of 40 were looked at). The single-use rule needs
+  no lock, because its key is used once and has no expired row. The lock is over before the
+  password is checked, two connections never wait for each other, and a form that waits
+  longer than 3 s is refused. The claim comes before every other check of the rule,
   because Authentik plans a new session and handles its form in one request. Each slot is
   free again 900 s after its own use. No slot, no usable address
   (`255.255.255.255`, Authentik's stand-in) or any error: the page is removed, and neither
   the name nor the password is looked at. Opening the page takes no slot.
+- **A form from another website** (`Sec-Fetch-Site: cross-site`, set by the browser and out
+  of a page's reach) is refused without taking a slot, or a hidden form elsewhere could use
+  up the visitor's ten tries. The ingress must pass that header on. A browser too old to
+  send it is not covered.
+- **No answer about names.** Every try gives the same status, headers and body whether the
+  name exists, is inactive, has no code app or is unknown: the page no longer repeats the
+  name (`show_matched_user: true`; with `false`, only an unknown one came back), and the
+  rule drops the name of an earlier form before anything else, or the notice would show it.
+  The time is not quite equal: see the table below.
 - **A proxy without the header.** When a trusted proxy sends no, an empty or a broken
   `X-Forwarded-For`, Authentik takes the proxy itself as the client. All such requests
   then share the ten tries of that one address. The ingress must always send the header.
@@ -845,7 +860,8 @@ The tables of the older campaigns above stay as they were recorded.
   has `failure_result: true`, so an error shows the page.
 - **Return address.** See [the operations guide](../../ops/README.md#return-address).
 - **Way back.** `alkion-lan-20261223-rollback.yaml` = the file deployed before (`153c1be`)
-  + engine mode `any` of the code-page binding + guarded removal of its rule. It is valid
+  + engine mode `any` of the code-page binding + guarded removal of its rule. That file
+  sets `show_matched_user` and the text of the refusal itself, so both come back too. It is valid
   only from this state and works on both images. To go further back, apply it first and
   then `alkion-lan-20261123-rollback.yaml`: that older file alone would leave the code page
   hidden and refuse every login.
@@ -862,22 +878,57 @@ T4_STATE=<new private 0700 dir> OLD_AUTH_IMAGE=<old image> qualification/p1/rede
 T4_STATE=<other private 0700 dir> NATIVE_PROBE=<binary> qualification/p1/native/run.sh campaign
 ```
 
+**When a campaign has passed.** It prints `{"campaign": "done"}` and exits 0 only when
+`check-receipts.py` finds every receipt as `expected/redesign.json` or
+`expected/native.json` describes it. A different value, a missing, empty or additional
+receipt, a failed background run, uncommitted changes, or a file that changed during the
+run ends it with an error and the list of differences. Values that vary (hashes, image
+IDs, some counters) are `"*"` there and must exist. Those two files are changed by hand
+and reviewed like code; no command writes them from a run. They were made from the
+receipts of the run below after going through each outcome. Cases 45, 46 and 121 hold the
+repeated result, and the changes since are added: among them, a wrongly configured user
+switch (36) now ends in the notice at once, without a code page for the other person. The same comparison alone:
+`python3 -I qualification/p1/check-receipts.py redesign RESULTS`.
+
 `T4_PREFIX` and `T4_SUBNET` give the containers and the network of each run a name and a
 subnet of their own, so both can run side by side.
 
 | File | sha256 |
 | --- | --- |
-| `blueprints/alkion-lan.yaml` | `6a7d4aa45414b99c6ade53b445c88a32b911bdc5801a3575a1509396639378d2` |
-| `rollback/alkion-lan-20261223-rollback.yaml` | `24457cdb66d7e9cc02b09fbdc1ea6f82d835881928ab783cb4a660e5b0220095` |
-| `ops/check-alkion-lan-drift` | `ea4c2d6b41fea9ae69b6c5fdc31b00a53cdf1da00f978b50ea9e75540b792f9d` |
-| `qualification/p1/redesign/actor.py` | `fabb30dd8e21fe1c2dbb825f4fa4727ef917a3bde3525931d1e7261448f43707` |
-| `qualification/p1/redesign/seed.py` | `ba92227bc92b476ab5c18390424f491da8eea495b191cec7d14f82259049b082` |
-| `qualification/p1/redesign/run.sh` | `3e55ec6b11c84bf50cd7ac4a3b9f63ce78586d92bd2c2a7aa629eac3e3ed67f8` |
-| `qualification/p1/native/native.py` | `96dd7bcb8dfd28755a19d22e92c6d30cc77a05fe9b089ee37d38a15b0ffb31a3` |
+| `blueprints/alkion-lan.yaml` | `2ac32077e70612384932660ad176ec2b40adaaeae906b3ed414428aabf88b1a6` |
+| `rollback/alkion-lan-20261223-rollback.yaml` | `216ea47836c138d9e0ef5f5803f7770a51628daa0c55acb271b0871db07b3552` |
+| `ops/check-alkion-lan-drift` | `68ea3a53a47671316f7a73b709f56053ac7d4406cd68f6f65dd563e71ccbe426` |
+| `qualification/p1/check-receipts.py` | `2950e09d4578b8ad39ad11b5845ce3a4b20647f1705ee9952fbf6f235eba7cc1` |
+| `qualification/p1/expected/redesign.json` | `47adbb5e00a4999b3f0e7751f00415888627c5d04fa8cf0cc5688527425cad68` |
+| `qualification/p1/expected/native.json` | `2468f5f314ac430e6e4b91f42f591bb7526ab0535f8381f946319302545925d4` |
+| `qualification/p1/redesign/actor.py` | `3bf4725842f6ceb117acc795eb21e891136a53d057b82e11b195bd2735ceb49b` |
+| `qualification/p1/redesign/seed.py` | `c5d5613df8df96e4db4698cde9ae3fb7f8771fcea58d7753b80acac7b21e40bb` |
+| `qualification/p1/redesign/run.sh` | `0a43725a2cfe91addc69e2d1d917cfb66aad2f67c24242c34c2e10dad6a7d482` |
+| `qualification/p1/native/native.py` | `9069165cd74d632dc767511604b782de17002ecf42c5b7be76c9a0c7f8bb36ae` |
 | `qualification/p1/native/seed_native.py` | `ca419077c70d0e9fa74c2cf91342b09e29836e02c758f66fd329a460d5f0be7d` |
-| `qualification/p1/native/run.sh` | `94921e5f77318b45ecd858cd95d7f58183356b1f2d21ff0938a39ed511d36e42` |
+| `qualification/p1/native/run.sh` | `d5a570508f3cee6222849f50e3626ea703c7364c0086f23aebb77e75c31a1e86` |
 
-**Run** (infra `6f99af8`, clean tree, 2026-12-23, both campaigns side by side):
+**Checked one by one after a review** (2026-12-23, over HTTP on one isolated instance, each
+form the first request of a new session). The two campaigns with this file are still to run.
+
+| What | Result |
+| --- | --- |
+| 40 at once from a fresh connection | 10 looked at, 30 refused |
+| 40 at once, ten old slots expired but still stored, 7 runs | 10 and 30 each time |
+| 40 at once, five slots valid and five expired, 5 runs | 5 and 35 each time |
+| 12 forms, a real wait of 15 minutes, then 40 at once; ten expired rows still stored | 10 and 2; then 10 and 30 |
+| 100 at once, 3 runs | 10 looked at; 77 or 78 refused; 12 or 13 answers with status 500; a second later the login works. The old setup gives as many 500s and looks at 86 to 88 |
+| All failed-login events of these runs | as many as forms looked at (160) |
+| The lock of one connection held from outside for 12 s | its forms are refused after 3.3 s and take no slot; another connection is answered in 0.5 s |
+| A form with `Sec-Fetch-Site: cross-site`, 12 times; then 11 of the own page | all refused, no slot taken; 10 looked at, 1 refused |
+| Existing, unknown, differently spelled and inactive name, no code app: the page, first and later try, refused in the same and in a new session | same status, headers and body |
+| The time of these answers (medians, two samples of 24 and 60 per name) | **not equal**: the first try with an unknown name is 9 to 17 ms faster than with an existing one (211 and 220 ms, 242 and 259 ms), and a refusal in the same session about 10 ms slower; a refusal in a new session is alike. This comes from Authentik's own work, not from the rule; the ten tries limit how often it can be measured |
+| An application, an OAuth and a proxy provider and a source added by hand | each reported by name; PASS after their removal |
+| Way back: rollback file on the new image, setting removed, old image, then the old file itself | sign-in works after each file and image; the new check passes, and so does the check of before with its old pin; `show_matched_user` and the old text are back |
+| The name case above on the old setup | reports the unknown name in every step, so it sees the difference |
+
+**Run of the file before that review** (infra `6f99af8`, clean tree, 2026-12-23, both
+campaigns side by side; the checksums above are newer):
 
 - `redesign/run.sh campaign` → `{"campaign": "done"}`, exit 0, 10:43–11:58 UTC, 179
   receipts, `SHA256SUMS` `9fa4e9d3928c8c5fca389cf6d22c5e1c395ed6b1673adab5e078ab915e17cde0`.
@@ -886,8 +937,7 @@ subnet of their own, so both can run side by side.
   ends in the notice instead of an empty code page (33).
 - One case had to be repeated: an apply that was still running undid the injected login-gate
   fault of case 44 before the sign-in. `seed.py` now waits for running applies. Repeated on
-  the same instance: refused, and the drift check reports it, as in November. The table
-  above holds `seed.py` with that wait; the campaign ran with the one of `6f99af8`.
+  the same instance: refused, and the drift check reports it, as in November.
 - `native/run.sh campaign` → `{"campaign": "done"}`, exit 0, 10:43–10:55 UTC,
   `SHA256SUMS` over 155 files `a3ab633649881c437f6f4caab1d108322ffb4babf613c9bfd66342f314593492`.
   Every case it shares with the campaign of 2026-11-30 has the same outcome.
@@ -910,4 +960,4 @@ subnet of their own, so both can run side by side.
 | Old setup on the new image; way back on the new image; way back on the old image without the setting | sign-in works and drift PASS in each |
 | Alkion's client: ten wrong passwords, then the right one | `refused`, 0 sessions |
 
-Not covered here: HTTPS, the ingress in front of the login, and a real 15-minute wait.
+Not covered here: HTTPS and the ingress in front of the login.
