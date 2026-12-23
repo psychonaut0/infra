@@ -199,7 +199,7 @@ def validate_networks(config, values):
             "database network must be internal and egress the only routed network")
     gate = networks["gate"]
     require({key: gate.get(key) for key in GATE_NETWORK} == GATE_NETWORK and not gate.get("external")
-            and gate.get("ipam") == {"config": [{"subnet": values["GATE_SUBNET"]}]},
+            and (gate.get("ipam") or {}).get("config") == [{"subnet": values["GATE_SUBNET"]}],
             "the gate network must be internal, isolated from this machine and have the configured range")
     for name, service in config["services"].items():
         attached = service.get("networks") or {}

@@ -210,6 +210,8 @@ class Life(Base):
             self.run_until(lambda: os.kill(os.getpid(), signal.SIGTERM))
         self.assertEqual(ended.exception.code, 0)
         # The owner's commands on what runs now.
+        with mock.patch.object(self.door, 'unit', return_value='activating'):
+            self.assertEqual(self.door.status()[0], 1)
         self.assertEqual(self.door.status()[0], 1, 'containers without the unit')
         self.active = True
         self.assertIn('no connection to Cloudflare', self.door.status()[1])

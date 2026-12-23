@@ -269,7 +269,10 @@ def unit(question):
 def status():
     """One line, and an exit code: 0 open, 3 closed, 1 neither."""
     enabled = unit('is-enabled') == 'enabled'
-    active = unit('is-active') == 'active'
+    state = unit('is-active')
+    if state == 'activating':
+        return 1, 'NOT OPEN YET: starting, or trying again after a failure. See: journalctl -u ' + UNIT
+    active = state == 'active'
     running = any(item['State']['Running'] for item in containers().values())
     if not running and not active:
         if not enabled:
