@@ -3,10 +3,10 @@
 
 The stand-in plays Cloudflare, GitHub, Telegram and hub.lan. Behind "Cloudflare" runs the
 real gate with its real rules, so "closed" means what the gate really answers. Gatus gets
-config.yaml with only the intervals of the Animus entries shortened; its settings file is
-made from .env.example. Its other entries reach nothing here and are not looked at.
+config.yaml with only the intervals of the Animus entries shortened (the notices' daily
+reminder to the five minutes Gatus allows at least); its settings file is made from .env.example. Its other entries reach nothing here and are not looked at.
 
-Needs Docker, openssl and PyYAML, no root and no way to the internet; about six minutes.
+Needs Docker, openssl and PyYAML, no root and no way to the internet; about twelve minutes.
 Creates containers and a network named after --prefix and removes exactly those again.
 
     gatus/check_animus.py [--prefix name] [--subnet 10.233.201.0/28]
@@ -41,7 +41,7 @@ ISSUER = f'https://{AUTH}/application/o/alkion-lan/'
 REFUSED = 'Not allowed at the gate'
 HANDLED = {'goauthentik/authentik': 'GHSA-aaaa-aaaa-aaaa', 'caddyserver/caddy': 'GHSA-bbbb-bbbb-bbbb',
            'cloudflare/cloudflared': 'GHSA-cccc-cccc-cccc'}
-NEW = 'GHSA-newn-ewne-wnew'
+NEW, NEWER, NEWEST = 'GHSA-newn-ewne-wnew', 'GHSA-newr-ewrn-ewrr', 'GHSA-wwst-wwst-wwst'
 ADVISORIES = '/repos/{}/security-advisories'
 # A page that would break a Telegram message, if it got into one.
 PAGE = '<!DOCTYPE html><title>`admin` *_[</title>' + '<script>`x`</script>' * 600
@@ -51,8 +51,11 @@ ENTRIES = {name: f'important/{name}' for name in (
     'Animus closed: login admin API', 'Animus closed: default login flow', 'Animus closed: system info',
     'Animus closed: plain HTTP', 'Animus new notice: authentik', 'Animus notice list: authentik',
     'Animus new notice: Caddy', 'Animus notice list: Caddy', 'Animus new notice: cloudflared',
-    'Animus notice list: cloudflared', 'Animus hourly report')}
+    'Animus notice list: cloudflared', 'Animus failed sign-ins', 'Animus report and setup check')}
+SIGN_INS, SETUP = 'Animus failed sign-ins', 'Animus report and setup check'
 BEAT = 20  # seconds, in place of 1h40m
+# The notices' daily reminder, as config.yaml has it: see the comment there.
+REMINDER = '23h'
 
 
 # --- The stand-in, run inside its own container ---------------------------------------
@@ -196,6 +199,9 @@ def shortened(text):
                             ('interval: 6h\n', 'interval: 10s\n', 6)):
         assert block.count(old) == count, f'{old!r}: {block.count(old)} places, not {count}'
         block = block.replace(old, new)
+    reminder = f'minimum-reminder-interval: {REMINDER}\n'
+    assert block.count(reminder) == 3, f'{reminder!r}: {block.count(reminder)} places, not 3'
+    block = block.replace(reminder, 'minimum-reminder-interval: 5m\n')
     assert tail.count('interval: 1h40m\n') == 1
     tail = tail.replace('interval: 1h40m\n', f'interval: {BEAT}s\n')
     return text[:start] + block + text[end:reports] + tail
@@ -305,12 +311,14 @@ class Check:
         return result
 
     def statuses(self):
+        """What the status page shows. Gatus keeps an answer for 10 seconds."""
         url = f'http://{self.address("gatus")}:8080/api/v1/endpoints/statuses'
         with urllib.request.urlopen(url, timeout=10) as answer:
             return {f'{e.get("group")}/{e["name"]}': e['results'] for e in json.load(answer)}
 
-    def report(self, *reasons, failed=0, check='success'):
-        """The real program of ct-animus sends to this monitor, with docker and systemctl stood in for."""
+    def report(self, sign_ins=None, setup=None, failed=0, check='success', ran=True, uptime=3600):
+        """The real program of ct-animus sends to this monitor, with docker, systemctl and the
+        time since the start stood in for. sign_ins and setup: the reason it is to give."""
         program = HERE.parent.parent / 'ct-animus' / 'ops' / 'send-animus-report'
         loader = importlib.machinery.SourceFileLoader('report', str(program))
         module = importlib.util.module_from_spec(importlib.util.spec_from_loader('report', loader))
@@ -326,14 +334,14 @@ class Check:
                 return subprocess.CompletedProcess(command, 0, f'{failed}\n', '')
             state = f'LoadState=loaded\nActiveState=inactive\nSubState=dead\nResult={check}\n' \
                     f'ExecMainStatus={0 if check == "success" else 1}\n' \
-                    f'ExecMainExitTimestamp=@{int(time.time()) - 60}\n'
+                    f'ExecMainExitTimestamp={f"@{int(time.time()) - 60}" if ran else ""}\n'
             return subprocess.CompletedProcess(command, 0, state, '')
 
         out = io.StringIO()
         status = module.main(['--settings', str(settings)], runner=runner, owner=os.getuid(), sleep=time.sleep,
-                             out=out)
-        assert status == 0, out.getvalue()
-        assert out.getvalue() == (f'report sent: bad ({"; ".join(reasons)})\n' if reasons else 'report sent: good\n'), \
+                             out=out, uptime=lambda: uptime)
+        said = [f'bad ({reason})' if reason else 'good' for reason in (sign_ins, setup)]
+        assert (status, out.getvalue()) == (0, f'report sent: sign-ins {said[0]}, setup check {said[1]}\n'), \
             out.getvalue()
 
     def wait(self, seconds, report=True):
@@ -360,6 +368,8 @@ PLAIN = key(HUB, '/healthz', 'http')
 def scenario(check):
     check.gatus()
     time.sleep(3)
+    check.expect('the two entries of the report are not on the status page before the first report',
+                 not {ENTRIES[SIGN_INS], ENTRIES[SETUP]} & set(check.statuses()))
     check.report()
 
     print('-- everything good')
@@ -409,22 +419,23 @@ def scenario(check):
         LIST['caddyserver/caddy']: {'status': 403, 'body': '{"message":"API rate limit exceeded"}'},
         LIST['cloudflare/cloudflared']: {'drop': True},
     })
-    check.report('too many failed sign-ins', failed=10)
+    many = 'too many failed sign-ins'
+    check.report(many, failed=10)
     time.sleep(12)  # one interval of the notice entries, fewer than three of the others
     first = check.news()
-    check.expect('a bad report is told at once, and the new notice',
+    check.expect('failed sign-ins are told at once, and the new notice',
                  sorted((name, state) for name, state, _ in first)
-                 == [('Animus hourly report', 'triggered'), ('Animus new notice: authentik', 'triggered')],
+                 == [(SIGN_INS, 'triggered'), ('Animus new notice: authentik', 'triggered')],
                  str([entry[:2] for entry in first]))
     notice = next(text for name, _, text in first if 'notice' in name)
     check.expect('the message names the new notice', NEW in notice and HANDLED['goauthentik/authentik'] in notice)
     told = list(first)
     for turn in range(8):
-        check.report('too many failed sign-ins', failed=10)
+        check.report(many, failed=10)
         time.sleep(8)
     told += check.news()
     wanted = sorted((name, 'triggered') for name in ENTRIES if name not in (
-        'Animus new notice: Caddy', 'Animus new notice: cloudflared', 'Animus notice list: authentik'))
+        'Animus new notice: Caddy', 'Animus new notice: cloudflared', 'Animus notice list: authentik', SETUP))
     check.expect('each of the twelve other alarms once, each naming its entry',
                  sorted((name, state) for name, state, _ in told) == wanted,
                  str(sorted(entry[:2] for entry in told)))
@@ -432,17 +443,19 @@ def scenario(check):
     check.expect('a page that got through is not in the message', '<script>' not in admin and len(admin) < 1000)
     print(f'   for example:\n{admin}\n')
     print(f'   and:\n{notice}\n')
-    results = check.statuses()[ENTRIES['Animus hourly report']]
+    results = check.statuses()[ENTRIES[SIGN_INS]]
     check.expect('the reason of a bad report is on the status page',
-                 any('too many failed sign-ins' in e for e in results[-1].get('errors') or []))
+                 any(many in e for e in results[-1].get('errors') or []))
 
-    print('-- a failed setup check')
-    check.report()
-    check.expect('a good report ends the alarm',
-                 [entry[:2] for entry in check.news()] == [('Animus hourly report', 'resolved')])
-    check.report('the setup check failed', check='exit-code')
-    check.expect('a failed setup check is told at once',
-                 [entry[:2] for entry in check.news()] == [('Animus hourly report', 'triggered')])
+    print('-- a failed setup check while the sign-ins alarm is open')
+    check.report(many, 'the setup check failed', failed=10, check='exit-code')
+    second = check.news()
+    check.expect('it is told too, by its own entry',
+                 [entry[:2] for entry in second] == [(SETUP, 'triggered')], str([entry[:2] for entry in second]))
+    time.sleep(11)  # the status page's own cache
+    results = check.statuses()[ENTRIES[SETUP]]
+    check.expect('with its reason on the status page',
+                 any('the setup check failed' in e for e in results[-1].get('errors') or []))
 
     print('-- everything good again')
     check.control({})
@@ -452,6 +465,33 @@ def scenario(check):
                     if 'new notice' not in name and name != 'Animus notice list: authentik')
     check.expect('each alarm but the notice says that it ended', resolved == wanted, str(resolved))
 
+    print('-- just after a start the setup check has not run yet')
+    check.report(ran=False, uptime=30)
+    check.expect('no alarm in the first ten minutes', check.news() == [])
+    time.sleep(11)
+    check.expect('and a good half on the status page', check.statuses()[ENTRIES[SETUP]][-1]['success'])
+    check.report(setup='the setup check has not run', ran=False, uptime=700)
+    check.expect('after them it is one', [entry[:2] for entry in check.news()] == [(SETUP, 'triggered')])
+    check.report()
+    check.expect('which ends with a run of the check',
+                 [entry[:2] for entry in check.news()] == [(SETUP, 'resolved')])
+
+    print('-- the server answers, but not that it is well')
+    check.control({HOME: {'status': 200, 'body': PAGE}, HEALTH: {'status': 200, 'body': '{"status":"degraded"}'}})
+    check.wait(45)
+    unwell = check.news()
+    check.expect('both health entries tell it, though the status is 200',
+                 sorted(entry[:2] for entry in unwell)
+                 == [('Animus hub at home', 'triggered'), ('Animus hub public', 'triggered')],
+                 str([entry[:2] for entry in unwell]))
+    check.expect('in short messages', all(len(text) < 1000 for _, _, text in unwell))
+    print(f'   for example:\n{unwell[0][2]}\n')
+    check.control({})
+    check.wait(35)
+    check.expect('and end with the good answer',
+                 sorted(entry[:2] for entry in check.news())
+                 == [('Animus hub at home', 'resolved'), ('Animus hub public', 'resolved')])
+
     print('-- the missing report')
     sent = time.time()
     check.report()
@@ -459,14 +499,14 @@ def scenario(check):
     check.expect(f'no message {BEAT - 6} s after the last report', check.news() == [])
     check.wait(BEAT * 2 + 6, report=False)
     missing = check.news()
-    check.expect('the missing report is told once',
-                 [entry[:2] for entry in missing] == [('Animus hourly report', 'triggered')],
+    check.expect('the missing report is told once, by one entry',
+                 [entry[:2] for entry in missing] == [(SETUP, 'triggered')],
                  str([entry[:2] for entry in missing]))
-    at = next(m['at'] for m in reversed(check.log()['messages']) if 'Animus hourly report' in m['text']) - sent
+    at = next(m['at'] for m in reversed(check.log()['messages']) if SETUP in m['text']) - sent
     check.expect(f'it came {at:.0f} s after the last report: between one and two intervals', BEAT <= at <= 2 * BEAT + 3)
     check.report()
     check.expect('and ends with the next report',
-                 [entry[:2] for entry in check.news()] == [('Animus hourly report', 'resolved')])
+                 [entry[:2] for entry in check.news()] == [(SETUP, 'resolved')])
 
     print('-- handling a notice: one line in the settings, then the monitor starts anew')
     newer = {LIST['goauthentik/authentik']: {'status': 200, 'body': json.dumps([{'ghsa_id': NEW}])}}
@@ -475,6 +515,24 @@ def scenario(check):
     time.sleep(3)
     check.wait(30)
     check.expect('no message for the handled notice', check.news() == [])
+
+    print('-- a newer notice while one is open: named by the daily reminder')
+    def listed(notice):
+        check.control({LIST['goauthentik/authentik']: {'status': 200, 'body': json.dumps([{'ghsa_id': notice}])}})
+    listed(NEWER)
+    check.wait(24)
+    opened = check.news()
+    check.expect('the next notice is told',
+                 [entry[:2] for entry in opened] == [('Animus new notice: authentik', 'triggered')]
+                 and NEWER in opened[0][2], str([entry[:2] for entry in opened]))
+    listed(NEWEST)
+    check.wait(250)
+    check.expect('one still newer says nothing of its own', check.news() == [])
+    check.wait(70)
+    again = check.news()
+    check.expect('the reminder comes and names the newest one',
+                 [entry[:2] for entry in again] == [('Animus new notice: authentik', 'triggered')]
+                 and NEWEST in again[0][2], str([entry[:2] for entry in again]))
     logs = run('docker', 'logs', check.names['gatus']) + \
         subprocess.run(['docker', 'logs', check.names['gatus']], capture_output=True, text=True).stderr
     check.expect('no token in the monitor\'s log', REPORT_TOKEN not in logs and TELEGRAM_TOKEN not in logs)
