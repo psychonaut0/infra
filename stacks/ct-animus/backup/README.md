@@ -2,8 +2,9 @@
 
 > **What protects ct-animus today (2026-12-22):** not this tooling. By the owner's decision the
 > guest is in the plain fleet backup until it moves to a VPS: `host-export.sh` on proxmoxmain
-> writes `animus.dump`, `authentik.dump` (both `pg_dump -Fc`) and `private-config.tar.gz`
-> (`.env`, `secrets/`, `/etc/animus-control`) to `/var/backup-export/ct-animus/`, and the nightly
+> writes `animus.dump`, `authentik.dump` (both `pg_dump -Fc`), `private-config.tar.gz`
+> (`.env`, `secrets/`, `/etc/animus-control`) and `machine-config.tar.gz` (the recovery check,
+> the guard's settings, the drift check's units) to `/var/backup-export/ct-animus/`, and the nightly
 > restic snapshot carries them as `host-cfg-main/ct-animus/`. Writers are not stopped, the two
 > dumps are not taken at the same instant, the Authentik volumes and the API image are not
 > included, and a restore has not been rehearsed. The dumps carry no roles: the stack's own
@@ -15,41 +16,70 @@
 
 ## Restore from the nightly copy
 
-The door stays closed until the last step, and nothing here needs the internet. The copy
-holds both databases, `.env` and all of `secrets/`, so also the settings of the gate and
-of the owner's commands. It doesn't hold the images, the stack's files or the installed
-tools: those come from their archives and this repository. Not rehearsed yet on a real copy.
+The door stays closed until the last step, and nothing here needs the internet. The order
+of steps 4 to 8 was rehearsed on 2026-12-23 with the real server program, a throw-away
+database and a made-up login; the whole on a real copy, with Authentik, not yet.
+
+| In the copy | What |
+| --- | --- |
+| `animus.dump`, `authentik.dump` | both databases |
+| `private-config.tar.gz` | `.env`, all of `secrets/` with the settings of the gate and of the owner's commands, and `/etc/animus-control` with the old recovery number |
+| `machine-config.tar.gz` | `/usr/local/libexec/animus-recovery-check`, `/etc/animus-ingress-guard/config.json`, `alkion-lan-drift.service` and `.timer` |
+
+If a file is missing, that night's export fails and lacks the archive it belongs in; the
+others are there. Not in the copy: the images, the stack's files and the installed tools,
+which come from their archives and this repository, and the login's files in `/data`.
 
 1. **Keep the old machine off.** Two servers with one identity must never run together. On
    the new one install the stack, its tools and the gate's files, and keep the door shut:
    `door.py status` says CLOSED. Create `/etc/animus-control/startup-hold`.
-2. **Settings.** Put `.env` and `secrets/` back with their owners and modes, and change what
-   is new, such as the machine's address. Leave the public address as it is.
+2. **Settings.** Put `.env`, `secrets/` and the files of `machine-config.tar.gz` back with
+   their owners and modes, and change what is new, such as the machine's address. Leave the
+   public address as it is. Leave the copy's `/etc/animus-control` unpacked somewhere else.
 3. **A fresh recovery number.** Write a new UUID as `HUB_RECOVERY_GENERATION` to
-   `/etc/animus-control/recovery.env`. Never reuse the old one, also not the one in the
-   copy's `/etc/animus-control`. Then `check-config.py --inspect-image`.
+   `/etc/animus-control/recovery.env`, never the old one. Note the old one from the copy's
+   `recovery.env`: step 5 needs it. Then `check-config.py --inspect-image`.
 4. **Both databases.** Start only them, empty, with
    `compose.py up -d app-postgres auth-postgres`: the first start makes the roles from
    `.env`. Then load each dump with `pg_restore`, `animus.dump` as `animus_admin` and
    `authentik.dump` as `postgres`.
-5. **`db recovery-prepare`** through `compose.py --profile operator run --rm migrate`, as a
-   restore (`never_opened: false`), with the fresh number and a manifest. The nightly copy
-   has none: list its files with their SHA-256 in one and keep it. The command needs no
-   sign-in. Until it has run, the guarded start refuses, because database and recovery
-   number disagree. It closes the database and ends every token, connected app and page
-   session.
+5. **`db recovery-prepare`** through `compose.py --profile operator run --rm migrate`. It
+   needs no sign-in, but these files:
+   - a manifest of the copy's files with their SHA-256. The nightly copy has none: write one
+     and keep it.
+   - the preparation record: `kind` `restore`, `never_opened` false, `generation` the fresh
+     number, `previous_generation` the old one, `allowances` an empty list. Without the old
+     number, or with a wrong one, the command refuses.
+
+   Until it has run, the guarded start refuses, because database and recovery number
+   disagree. It closes the database and ends every right, reader, API token, connected app
+   and page session.
 6. **Start while still closed.** Remove the startup hold and start `animus-stack.service`.
    The server runs and gives no personal data to anyone.
-7. **The owner signs in at home,** at `http://auth.lan`, over the operator's way through the
-   Proxmox host. A sign-in on the public page is refused by the commands. They ask the login
-   directly inside this machine, so this works without internet.
-8. **Repair, review, open:** give the grants again, then `db recovery-review` with the
-   owner's fresh token, then `db recovery-open` with the repair record. The files they take
-   are described in the server's recovery guide.
-9. **Look:** the owner's data at home, and that the drift check passes. The login's keys and
-   setup are in its database; its files in `/data` are not in the copy.
+7. **`db recovery-open`** with the repair record and the revision that step 5 printed. No
+   sign-in either. The server is open now and still gives nothing to anyone, because no
+   right is left. A normal grant only works from here on, not before.
+8. **The owner signs in at home and gives the rights back,** at `http://auth.lan` over the
+   operator's way through the Proxmox host. A sign-in on the public page is refused by the
+   commands. They ask the login directly inside this machine, so this works without
+   internet. For each app of the owner's, such as Alkion: `db grant-app` in its normal mode,
+   once to prepare, then to execute with a fresh token. API tokens and connected apps don't
+   come back; they are made anew on the account page.
+9. **Look:** the owner's data at home, and that the drift check passes.
 10. **The door last:** `door.py open`. The credentials of the tunnel are in the copy. The
-    phone signs in again, and scripts and apps get new access.
+    phone signs in again.
+
+Step 8 needs the real strong policy in `strong-auth-policy.commands.json`, so it works from
+the switch to the public address on. Before the switch the placeholder is there, and no
+command that needs a strong sign-in passes: the normal grant is refused. Then the grant must
+be part of the preparation: before step 5 start the login too, and the owner signs in;
+`db grant-app --mode recovery` prepares the grant and prints its allowance, that allowance
+goes into the record's list, and the grant is executed with `--preparation-file` before
+step 7.
+
+`db recovery-review` is no step of this. It decides about single old changes that a phone or
+app reports as uncertain. The fields of all files are described in the server's recovery
+guide, `docs/development/recovery-control.md` of the Animus repository.
 
 ## Coherent backup (not in use)
 
@@ -201,9 +231,10 @@ status must fail that monitor. No deployed alert is claimed by this source.
 6. Use the separately reviewed typed `db recovery-prepare` with fresh G and the
    exact manifest, staying closed. Repair the SAME provider principal, revoke old
    sessions/access/refresh credentials, replace factors/recovery codes and verify
-   normal strong login. Reconcile off-host restrictions, deletion/writer fences,
-   grants, current-G reader registrations and old/offline clients/receipts before
-   typed reviewed open. Never use production SQL to bypass these controls. This
+   normal strong login. Reconcile off-host restrictions, deletion/writer fences
+   and old/offline clients/receipts before typed reviewed open. Grants come after it,
+   as in steps 7 and 8 above: while closed only a grant or reader registration that
+   the preparation allows is accepted. Never use production SQL to bypass these controls. This
    tool has no open command, provider reset or implicit owner bootstrap.
 
 The mechanism supports only an empty isolated target with pinned versions.
