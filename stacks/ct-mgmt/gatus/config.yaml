@@ -227,94 +227,199 @@ endpoints:
     alerts:
       - type: telegram
 
-  # Separate dimensions: healthz is process/route liveness, not an owner read.
-  - name: Animus API liveness
+  # --- Animus: the home server and its two public names (ct-animus) ---
+  # The domain, the report's token and the handled notices are private settings in
+  # gatus/.env. All of them must be there before this file is used: without the token
+  # Gatus does not start at all. See stacks/ct-animus/ops/README.md, "Alarms", and
+  # check them with gatus/check_animus.py.
+
+  # Asked at home. Together with the public name it tells whether the server is down
+  # or only the way to it.
+  - name: Animus hub at home
     group: important
     url: "http://hub.lan/healthz"
     interval: 1m
     conditions:
       - "[CONNECTED] == true"
       - "[STATUS] == 200"
-    alerts: &animus-alerts
+    alerts:
       - type: telegram
 
-  - name: Animus canonical provider discovery
+  - name: Animus hub public
     group: important
-    url: "http://auth.lan/application/o/alkion-lan/.well-known/openid-configuration"
+    url: "https://hub.${ANIMUS_PUBLIC_DOMAIN}/healthz"
     interval: 1m
+    client: &as-it-is
+      # A redirect is an answer of its own and never followed.
+      ignore-redirect: true
     conditions:
       - "[CONNECTED] == true"
       - "[STATUS] == 200"
-      - "[BODY].issuer == \"http://auth.lan/application/o/alkion-lan/\""
-    alerts: *animus-alerts
+    alerts:
+      - type: telegram
 
-  - name: Animus collection freshness
+  - name: Animus login public
     group: important
-    url: "http://backup.lan/animus-operations.json"
+    url: "https://auth.${ANIMUS_PUBLIC_DOMAIN}/application/o/alkion-lan/.well-known/openid-configuration"
     interval: 1m
+    client: *as-it-is
     conditions:
+      - "[CONNECTED] == true"
       - "[STATUS] == 200"
-      - "[BODY].observed == true"
-    alerts: *animus-alerts
+      - "[BODY].issuer == https://auth.${ANIMUS_PUBLIC_DOMAIN}/application/o/alkion-lan/"
+    alerts:
+      - type: telegram
 
-  - name: Animus database health
+  # Closed places. Each must get the gate's own refusal, told apart by its status and
+  # its words; anything else is an alarm: an answer of the service, a redirect, a 5xx,
+  # no answer. The answer itself stays out of the message: a page that got through
+  # would be too long for Telegram, and the alarm would be lost.
+  - name: "Animus closed: login admin page"
     group: important
-    url: "http://backup.lan/animus-operations.json"
-    interval: 1m
+    url: "https://auth.${ANIMUS_PUBLIC_DOMAIN}/if/admin/"
+    interval: 5m
+    client: *as-it-is
+    ui: &no-answer-in-messages
+      dont-resolve-failed-conditions: true
     conditions:
-      - "[STATUS] == 200"
-      - "[BODY].database_ready == true"
-    alerts: *animus-alerts
+      - "[STATUS] == 403"
+      - "[BODY] == Not allowed at the gate"
+    alerts:
+      - type: telegram
+        description: "Not the gate's refusal. Unless everything public is down, close the door."
 
-  - name: Animus provider service health
+  - name: "Animus closed: login admin API"
     group: important
-    url: "http://backup.lan/animus-operations.json"
-    interval: 1m
+    url: "https://auth.${ANIMUS_PUBLIC_DOMAIN}/api/v3/root/config/"
+    interval: 5m
+    client: *as-it-is
+    ui: *no-answer-in-messages
     conditions:
-      - "[STATUS] == 200"
-      - "[BODY].provider_ready == true"
-    alerts: *animus-alerts
+      - "[STATUS] == 403"
+      - "[BODY] == Not allowed at the gate"
+    alerts:
+      - type: telegram
+        description: "Not the gate's refusal. Unless everything public is down, close the door."
 
-  - name: Animus recovery authority
+  - name: "Animus closed: default login flow"
     group: important
-    url: "http://backup.lan/animus-operations.json"
-    interval: 1m
-    # recovery_closed is a separate informational bit. A matching intentionally
-    # closed generation is valid authority; it cannot satisfy the owner-read bit.
+    url: "https://auth.${ANIMUS_PUBLIC_DOMAIN}/if/flow/default-authentication-flow/"
+    interval: 5m
+    client: *as-it-is
+    ui: *no-answer-in-messages
     conditions:
-      - "[STATUS] == 200"
-      - "[BODY].control_ready == true"
-    alerts: *animus-alerts
+      - "[STATUS] == 403"
+      - "[BODY] == Not allowed at the gate"
+    alerts:
+      - type: telegram
+        description: "Not the gate's refusal. Unless everything public is down, close the door."
 
-  - name: Animus storage headroom
+  - name: "Animus closed: system info"
     group: important
-    url: "http://backup.lan/animus-operations.json"
-    interval: 1m
+    url: "https://hub.${ANIMUS_PUBLIC_DOMAIN}/v1/system/info"
+    interval: 5m
+    client: *as-it-is
+    ui: *no-answer-in-messages
     conditions:
-      - "[STATUS] == 200"
-      - "[BODY].source_storage_ok == true"
-      - "[BODY].receiver_storage_ok == true"
-    alerts: *animus-alerts
+      - "[STATUS] == 404"
+      - "[BODY] == Not found"
+    alerts:
+      - type: telegram
+        description: "Not the gate's refusal. Unless everything public is down, close the door."
 
-  - name: Animus recent authenticated read
+  # Cloudflare's rule refuses plain HTTP; should it go, the gate refuses it too.
+  - name: "Animus closed: plain HTTP"
     group: important
-    url: "http://backup.lan/animus-operations.json"
-    interval: 1m
-    # Owner renews a bounded actual read <=24h. No continuous login/refresh claim.
+    url: "http://hub.${ANIMUS_PUBLIC_DOMAIN}/healthz"
+    interval: 5m
+    client: *as-it-is
+    ui: *no-answer-in-messages
     conditions:
-      - "[STATUS] == 200"
-      - "[BODY].authenticated_read_recent == true"
-    alerts: *animus-alerts
+      - "[STATUS] == 403"
+    alerts:
+      - type: telegram
+        description: "Plain HTTP is not refused. Look at Cloudflare's rule."
 
-  - name: Animus coherent offhost protection
+  # New security notices of the three programs in front of the data, from each
+  # project's own list at GitHub. Two entries each: the notice one tells at once, and
+  # stays quiet while the list can't be read; the list one tells when that lasts a day.
+  # Without an account GitHub allows 60 requests an hour from one address; these take
+  # 24 a day. The "(INVALID)" text is what Gatus puts in place of a value it can't
+  # read (v5.37.0, tried by gatus/check_animus.py): try it again with a new version.
+  - name: "Animus new notice: authentik"
     group: important
-    url: "http://backup.lan/animus.json"
-    interval: 15m
+    url: "https://api.github.com/repos/goauthentik/authentik/security-advisories?per_page=1&sort=published&direction=desc"
+    interval: 6h
+    conditions:
+      - "[BODY][0].ghsa_id == any(${ANIMUS_HANDLED_AUTHENTIK}, [BODY][0].ghsa_id (INVALID))"
+    alerts:
+      - type: telegram
+        failure-threshold: 1
+        # A "resolved" would only mean the list could not be read for a while.
+        send-on-resolved: false
+        description: "A security notice that is not handled. Its ID is in the condition below."
+
+  - name: "Animus notice list: authentik"
+    group: important
+    url: "https://api.github.com/repos/goauthentik/authentik/security-advisories?per_page=1&sort=published&direction=desc"
+    interval: 6h
     conditions:
       - "[STATUS] == 200"
-      - "[BODY].protected == true"
-      - "[BODY].timestamp_unix > 0"
-    alerts: *animus-alerts
+      - "has([BODY][0].ghsa_id) == true"
+    alerts:
+      - type: telegram
+        failure-threshold: 4
+        description: "The list of security notices could not be read for most of a day."
+
+  - name: "Animus new notice: Caddy"
+    group: important
+    url: "https://api.github.com/repos/caddyserver/caddy/security-advisories?per_page=1&sort=published&direction=desc"
+    interval: 6h
+    conditions:
+      - "[BODY][0].ghsa_id == any(${ANIMUS_HANDLED_CADDY}, [BODY][0].ghsa_id (INVALID))"
+    alerts:
+      - type: telegram
+        failure-threshold: 1
+        # A "resolved" would only mean the list could not be read for a while.
+        send-on-resolved: false
+        description: "A security notice that is not handled. Its ID is in the condition below."
+
+  - name: "Animus notice list: Caddy"
+    group: important
+    url: "https://api.github.com/repos/caddyserver/caddy/security-advisories?per_page=1&sort=published&direction=desc"
+    interval: 6h
+    conditions:
+      - "[STATUS] == 200"
+      - "has([BODY][0].ghsa_id) == true"
+    alerts:
+      - type: telegram
+        failure-threshold: 4
+        description: "The list of security notices could not be read for most of a day."
+
+  - name: "Animus new notice: cloudflared"
+    group: important
+    url: "https://api.github.com/repos/cloudflare/cloudflared/security-advisories?per_page=1&sort=published&direction=desc"
+    interval: 6h
+    conditions:
+      - "[BODY][0].ghsa_id == any(${ANIMUS_HANDLED_CLOUDFLARED}, [BODY][0].ghsa_id (INVALID))"
+    alerts:
+      - type: telegram
+        failure-threshold: 1
+        # A "resolved" would only mean the list could not be read for a while.
+        send-on-resolved: false
+        description: "A security notice that is not handled. Its ID is in the condition below."
+
+  - name: "Animus notice list: cloudflared"
+    group: important
+    url: "https://api.github.com/repos/cloudflare/cloudflared/security-advisories?per_page=1&sort=published&direction=desc"
+    interval: 6h
+    conditions:
+      - "[STATUS] == 200"
+      - "has([BODY][0].ghsa_id) == true"
+    alerts:
+      - type: telegram
+        failure-threshold: 4
+        description: "The list of security notices could not be read for most of a day."
 
   - name: Backup freshness
     group: important
@@ -453,3 +558,21 @@ endpoints:
         failure-threshold: 3
         success-threshold: 2
         send-on-resolved: true
+
+# --- Reports that are pushed here ---
+
+external-endpoints:
+  # ct-animus sends it every hour (stacks/ct-animus/ops/send-animus-report): fewer than
+  # ten failed sign-ins in that hour and the last daily setup check passed. A bad one is
+  # an alarm at once. Gatus looks for a missing one once per interval and then asks
+  # whether one came within it, so that alarm comes 1h40 to 3h20 after the last report.
+  - name: Animus hourly report
+    group: important
+    token: "${ANIMUS_REPORT_TOKEN}"
+    heartbeat:
+      interval: 1h40m
+    alerts:
+      - type: telegram
+        failure-threshold: 1
+        success-threshold: 1
+        description: "Bad or missing report of ct-animus. The reason stands on the status page."
