@@ -14,8 +14,12 @@ import difflib
 import subprocess
 from datetime import datetime, timezone
 import hashlib
+import ipaddress
 import json
+import os
 from pathlib import Path
+import threading
+import time
 from types import ModuleType, SimpleNamespace as NS
 from urllib.parse import urlencode
 import unittest
@@ -28,8 +32,13 @@ STACK = Path(__file__).resolve().parent
 BLUEPRINT = STACK / 'blueprints' / 'alkion-lan.yaml'
 ROLLBACK = STACK / 'rollback' / 'alkion-lan-20261118-rollback.yaml'
 REDESIGN_ROLLBACK = STACK / 'rollback' / 'alkion-lan-20261123-rollback.yaml'
+ACCESS_ROLLBACK = STACK / 'rollback' / 'alkion-lan-20261223-rollback.yaml'
+# The blueprint deployed before the 2026-12-23 public access setup, by commit and sha512.
+BEFORE_ACCESS = '153c1be'
+BEFORE_ACCESS_SHA512 = ('e5c5d91f11a466324917aaad87abc1560be20a9e6ec9209a8478332545f84fe9'
+                        'e56e721177514c49698fd8fbf3b357fb51f5102e00158de2b2e8079f2557f2e9')
 # sha256 of blueprints/alkion-lan.yaml as deployed before the 2026-11-23 redesign
-# (infra c693d82); the redesign rollback must be exactly that plus added entries.
+# (d712bb8 in the published history, c693d82 in older notes); the redesign rollback must be exactly that plus added entries.
 DEPLOYED_SHA256 = 'd560cd504c803dd4de87f74628ab2400746ae9360079ca351fb43ae814b748ef'
 # sha256 of blueprints/alkion-lan.yaml before the 2026-11-18 simplification
 # (at bcd1a2e, last changed in add47cb); the rollback must reproduce it exactly.
@@ -58,7 +67,7 @@ class Loader(yaml.SafeLoader):
     pass
 
 
-for _tag in ('!KeyOf', '!Find', '!Context', '!AtIndex', '!If', '!Condition'):
+for _tag in ('!KeyOf', '!Find', '!Context', '!AtIndex', '!If', '!Condition', '!Env'):
     Loader.add_constructor(_tag, lambda loader, node, tag=_tag: Tag(
         tag, loader.construct_scalar(node) if isinstance(node, yaml.ScalarNode)
         else loader.construct_sequence(node, deep=True)))
@@ -68,10 +77,24 @@ ENTRIES = DOCUMENT['entries']
 BY_ID = {entry['id']: entry for entry in ENTRIES if 'id' in entry}
 ROLLBACK_DOCUMENT = yaml.load(ROLLBACK.read_text(), Loader=Loader)
 REDESIGN_ROLLBACK_DOCUMENT = yaml.load(REDESIGN_ROLLBACK.read_text(), Loader=Loader)
+ACCESS_ROLLBACK_DOCUMENT = yaml.load(ACCESS_ROLLBACK.read_text(), Loader=Loader)
 PINNED = {'negate': False, 'failure_result': False, 'enabled': True, 'timeout': 30}
 GATED = {'evaluate_on_plan': False, 're_evaluate_policies': True, 'invalid_response_action': 'retry',
          'policy_engine_mode': 'all'}
-NOTICE = "Sign-in couldn't be completed. Go back to Alkion and tap Connect again."
+NOTICE = ("Sign-in couldn't be completed. Go back to where you started and try again. "
+          'After several tries, wait 15 minutes first.')
+SETTING = 'ANIMUS_ACCOUNT_RETURN_ADDRESS'
+ACCOUNT = 'https://hub.example.org/account/callback'
+
+
+def at_commit(commit):
+    return subprocess.run(['git', '-C', str(STACK), 'show', commit + ':stacks/ct-animus/blueprints/alkion-lan.yaml'],
+                          capture_output=True, text=True, check=True).stdout
+
+
+def setting(value):
+    """The environment of the Authentik containers, with only this one setting in it."""
+    return patch.dict('os.environ', {} if value is None else {SETTING: value}, clear=True)
 
 
 def raw_entries(text):
@@ -97,6 +120,12 @@ def resolve(value, context):
     if value.name == '!AtIndex':
         obj, attribute, default = (resolve(part, context) for part in value.value)
         return obj[attribute] if attribute in obj else default
+    if value.name == '!Env':
+        return os.environ.get(value.value) or None
+    if value.name == '!If':
+        condition, when_true, when_false = value.value
+        return [{key: resolve(item, context) for key, item in row.items()}
+                for row in (when_true if resolve(condition, context) else when_false)]
     raise AssertionError('unexpected tag in switch: ' + value.name)
 
 
@@ -141,27 +170,84 @@ def stock_imports():
     authorize_view.SESSION_KEY_LAST_LOGIN_UID = LAST_LOGIN
     django_cache = ModuleType('django.core.cache')
     django_cache.cache = CACHE
+    django_db = ModuleType('django.db')
+    django_db.connection = django_db.transaction = DATABASE
     with patch.dict('sys.modules', {'authentik.events.signals': signals, 'authentik.flows.views.executor': executor,
                                     'authentik.providers.oauth2.views.authorize': authorize_view,
-                                    'django.core.cache': django_cache}):
+                                    'django.core.cache': django_cache, 'django.db': django_db}):
         yield
 
 
 class Cache:
-    """django_postgres_cache add(): an INSERT on the key, False when the key exists."""
+    """django_postgres_cache add(): an INSERT on the key, False when the key exists.
+    `rows` maps a key to its remaining life; `lost` holds keys another request takes first."""
 
     def __init__(self):
-        self.rows, self.calls = {}, []
+        self.rows, self.calls, self.lost, self.stale, self.reads = {}, [], set(), set(), 0
+        self.lock = threading.Lock()
+
+    def reset(self):
+        self.__init__()
+
+    def get_many(self, keys):
+        self.reads += 1
+        return {key: 'claimed' for key in keys if key in self.rows}
 
     def add(self, key, value, timeout):
-        self.calls.append((key, timeout))
-        if key in self.rows:
-            return False
-        self.rows[key] = value
-        return True
+        """`stale` holds keys whose expired row is still there: as in the real store it is
+        found first and deleted by its key in a step of its own, whoever has it by then."""
+        found = key in self.stale
+        if found:
+            time.sleep(0.001)
+        with self.lock:
+            if found:
+                self.stale.discard(key)
+                self.rows.pop(key, None)
+            self.calls.append((key, timeout))
+            if key in self.rows or key in self.lost:
+                return False
+            self.rows[key] = timeout
+            return True
 
 
 CACHE = Cache()
+
+
+class Database:
+    """django.db's connection and transaction: advisory locks that end with their transaction."""
+
+    def __init__(self):
+        self.locks, self.log, self.here, self.guard = {}, [], threading.local(), threading.Lock()
+        self.timeout = False
+
+    @contextmanager
+    def atomic(self, durable=False):
+        if getattr(self.here, 'held', None) is not None:
+            raise RuntimeError('durable atomic block nested')
+        self.here.held, self.here.durable = [], durable
+        try:
+            yield
+        finally:
+            for lock in self.here.held:
+                lock.release()
+            self.here.held = None
+
+    @contextmanager
+    def cursor(self):
+        yield self
+
+    def execute(self, sql, params=()):
+        self.log.append((sql, tuple(params)))
+        if 'pg_advisory_xact_lock' in sql:
+            if self.timeout:
+                raise RuntimeError('canceling statement due to lock timeout')
+            with self.guard:
+                lock = self.locks.setdefault(params[0], threading.Lock())
+            lock.acquire()
+            self.here.held.append(lock)
+
+
+DATABASE = Database()
 
 
 def authorize(**changes):
@@ -205,17 +291,59 @@ NEAR_MISSES = (
 
 
 class RedirectAndPkceTests(unittest.TestCase):
-    def test_provider_lists_exactly_the_two_strict_authorization_redirects(self):
+    def test_provider_lists_the_two_strict_redirects_and_the_one_of_the_setting(self):
         provider = BY_ID['alkion-lan-provider']['attrs']
-        self.assertEqual(provider['redirect_uris'], [
-            {'matching_mode': 'strict', 'redirect_uri_type': 'authorization', 'url': NATIVE},
-            {'matching_mode': 'strict', 'redirect_uri_type': 'authorization', 'url': LOOPBACK}])
+        for value, urls in ((None, (NATIVE, LOOPBACK)), ('', (NATIVE, LOOPBACK)), (ACCOUNT, (NATIVE, LOOPBACK, ACCOUNT))):
+            with self.subTest(setting=value), setting(value):
+                self.assertEqual(resolve(provider['redirect_uris'], {}), [
+                    {'matching_mode': 'strict', 'redirect_uri_type': 'authorization', 'url': url} for url in urls])
         self.assertEqual((provider['client_type'], provider['client_id']), ('public', 'alkion-lan'))
         self.assertEqual(provider['grant_types'], ['authorization_code', 'refresh_token'])
         self.assertNotIn('require_pkce', provider)  # no such provider field in 2026.8.5
         for policy in ('pkce-policy', 'authorization-entry-policy'):
             source = BY_ID[policy]['attrs']['expression']
             self.assertEqual((source.count(NATIVE), source.count(LOOPBACK), source.count('127.0.0.1')), (1, 1, 1))
+            # The setting is read when the rule runs and never becomes part of its text.
+            self.assertEqual(source.count(f'os.environ.get("{SETTING}", "")'), 1)
+        self.assertNotIn('!Format', BLUEPRINT.read_text())
+        self.assertEqual(BLUEPRINT.read_text().count('!Env ' + SETTING), 2)  # both in the provider's list
+
+    def admitted(self, redirect):
+        """Which of the two rules admits this redirect with the present environment."""
+        with stock_imports(), patch('time.time', return_value=1200):
+            return (expression('pkce-policy')(authorize(oauth_redirect_uri=redirect)),
+                    expression('authorization-entry-policy')(authorization_entry(redirect)[0]))
+
+    def test_the_setting_adds_exactly_one_address_to_both_rules(self):
+        for value in (None, '', ACCOUNT):
+            with self.subTest(setting=value), setting(value):
+                self.assertEqual(self.admitted(ACCOUNT), (value == ACCOUNT,) * 2)
+                for redirect in (NATIVE, LOOPBACK):
+                    self.assertEqual(self.admitted(redirect), (True, True))
+        with setting(ACCOUNT):
+            for redirect in (*NEAR_MISSES, ACCOUNT + '/', ACCOUNT + '?x=1', ACCOUNT + '#x', ACCOUNT.upper(), ACCOUNT + '\n',
+                             'http://hub.example.org/account/callback', 'https://hub.example.org:443/account/callback',
+                             'https://evil.example/account/callback', 'https://hub.example.org.evil.example/account/callback',
+                             'https://hub.example.org/account/callback/x', 'https://hub.example.org/callback'):
+                with self.subTest(redirect=redirect):
+                    self.assertEqual(self.admitted(redirect), (False, False))
+        with setting('https://hub.example.org:8443/account/callback'):
+            self.assertEqual(self.admitted('https://hub.example.org:8443/account/callback'), (True, True))
+            self.assertEqual(self.admitted(ACCOUNT), (False, False))
+
+    def test_an_invalid_setting_opens_nothing_and_breaks_nothing(self):
+        for value in ('http://hub.example.org/account/callback', 'https://hub.example.org/callback', 'https://hub.example.org',
+                      'https://user@hub.example.org/account/callback', 'https://hub.example.org/x/account/callback',
+                      'https://evil.example/?/account/callback', 'https://evil.example/#/account/callback',
+                      'https:///account/callback', 'https://hub.example.org:/account/callback', ACCOUNT + ' ', ACCOUNT + '\n',
+                      ' ' + ACCOUNT, 'https://*/account/callback', 'https://.*/account/callback\\', '*', '.*',
+                      'dev.example:/account/callback', '", "https://evil.example/account/callback',
+                      '")\n                return True\n            x = ("https://hub.example.org/account/callback'):
+            with self.subTest(setting=value), setting(value):
+                for redirect in (value, ACCOUNT, 'https://evil.example/account/callback'):
+                    self.assertEqual(self.admitted(redirect), (False, False))
+                for redirect in (NATIVE, LOOPBACK):
+                    self.assertEqual(self.admitted(redirect), (True, True))
 
     def test_pkce_admits_s256_for_each_registered_redirect(self):
         for redirect in (NATIVE, LOOPBACK):
@@ -349,7 +477,7 @@ class FlowSimplificationTests(unittest.TestCase):
             'identifiers': {'name': 'animus-lan-normal-identification'},
             'attrs': {'user_fields': ['username'], 'password_stage': Tag('!KeyOf', 'password'),
                       'captcha_stage': None, 'webauthn_stage': None, 'case_insensitive_matching': True,
-                      'show_matched_user': False, 'pretend_user_exists': True, 'enable_remember_me': False,
+                      'show_matched_user': True, 'pretend_user_exists': True, 'enable_remember_me': False,
                       'enrollment_flow': None, 'recovery_flow': None, 'passwordless_flow': None,
                       'sources': [], 'show_source_labels': False}})
         self.assertEqual(BY_ID['password']['attrs']['backends'], ['authentik.core.auth.InbuiltBackend'])
@@ -535,8 +663,7 @@ class PromptLoginTests(unittest.TestCase):
         self.assertNotIn('hub_policy_request', plan.context['auth_method_args'])
 
     def setUp(self):
-        CACHE.rows.clear()
-        CACHE.calls.clear()
+        CACHE.reset()
 
     def run_policy(self, request, now):
         with stock_imports(), patch('time.time', return_value=now):
@@ -545,8 +672,7 @@ class PromptLoginTests(unittest.TestCase):
     def test_bound_fresh_ceremony_gets_one_code_claimed_atomically(self):
         for prompt in ('login', None):
             with self.subTest(prompt=prompt):
-                CACHE.rows.clear()
-                CACHE.calls.clear()
+                CACHE.reset()
                 request, now = app_request(prompt=prompt)
                 self.assertIs(self.run_policy(request, now), True)
                 self.assertEqual(CACHE.calls, [('animus-lan/claimed-login/event-a', 900)])
@@ -657,7 +783,7 @@ class RedesignShapeTests(unittest.TestCase):
 
     def test_exact_normal_and_authorization_binding_sets(self):
         self.assertEqual(final_bindings(DOCUMENT, 'normal-flow'), {
-            ('normal-identification', 10): GATED, ('totp-validation', 30): UNCONDITIONAL,
+            ('normal-identification', 10): GATED, ('totp-validation', 30): GATED,
             ('login', 50): GATED, ('normal-denied', 60): GATED})
         self.assertEqual(final_bindings(DOCUMENT, 'authorization-flow'), {})
         absent = [entry_key(e) for e in ENTRIES if e['model'] == 'authentik_flows.flowstagebinding'
@@ -686,8 +812,13 @@ class RedesignShapeTests(unittest.TestCase):
                                                            'policy': Tag('!KeyOf', policy), 'order': 0})
                 self.assertEqual(found[0]['attrs'], PINNED)
         all_bindings = [e for e in ENTRIES if e['model'] == 'authentik_policies.policybinding']
-        self.assertEqual(len(all_bindings), 6)
-        self.assertTrue(all(e['attrs'] == PINNED for e in all_bindings))
+        self.assertEqual(len(all_bindings), 7)
+        # The code page's own rule is the only one that keeps its stage when it fails.
+        code, = policy_bindings_on('normal-code-binding')
+        self.assertEqual(code['identifiers'], {'target': Tag('!KeyOf', 'normal-code-binding'),
+                                               'policy': Tag('!KeyOf', 'code-page-policy'), 'order': 0})
+        self.assertEqual(code['attrs'], PINNED | {'failure_result': True})
+        self.assertTrue(all(e['attrs'] == PINNED for e in all_bindings if e is not code))
 
     def test_fail_closed_entry_order(self):
         """Every prefix of the file is fail-closed (defence in depth; the import is atomic)."""
@@ -708,6 +839,11 @@ class RedesignShapeTests(unittest.TestCase):
                     # Switching to re-evaluation only after the gate is bound.
                     self.assertIn(granting[stage, order], state['gates'], f'entry {index}')
                     state['reevaluate'].add((stage, order))
+            if entry.get('id') == 'normal-code-binding':
+                state['code_reevaluated'] = True
+            if entry['model'] == 'authentik_policies.policybinding' and entry['identifiers']['policy'].value == 'code-page-policy':
+                # At plan time its rule would find nobody and plan the code page out.
+                self.assertTrue(state.get('code_reevaluated'), f'entry {index}')
             if entry['model'] == 'authentik_policies.policybinding' and entry['identifiers']['policy'].value in (
                     'entry-gate-policy', 'login-gate-policy'):
                 state['gates'].add(entry['identifiers']['policy'].value)
@@ -733,6 +869,16 @@ class RedesignShapeTests(unittest.TestCase):
                          'entry-policy', 'final-policy', 'authorization-entry-policy', 'authorization-final-policy',
                          'pkce-policy', 'assurance-mapping', *LABELS):
             with self.subTest(entry=entry_id):
+                if entry_id in ('pkce-policy', 'authorization-entry-policy'):
+                    # Changed 2026-12-23: only the third address and the two imports it needs.
+                    added = set(forward[entry_id].splitlines()) - set(previous[entry_id].splitlines())
+                    self.assertEqual({line.strip() for line in added}, {
+                        'import os', 'import re', 'account = os.environ.get("ANIMUS_ACCOUNT_RETURN_ADDRESS", "")',
+                        'if re.fullmatch(r"https://[a-z0-9.-]+(:[0-9]{1,5})?/account/callback", account):',
+                        'redirects.append(account)',
+                        'redirects = ["dev.animusstudio.alkion.dev:/oauth2redirect", "http://127.0.0.1:43819/callback"]',
+                    })
+                    continue
                 self.assertEqual(forward[entry_id], previous[entry_id])
 
     def test_enrollment_and_repair_unchanged_from_the_deployed_blueprint(self):
@@ -756,10 +902,11 @@ class RedesignShapeTests(unittest.TestCase):
         self.assertIn('an eligible user still\n# completes and gets a code', source.replace('        # ', '# '))
 
 
-def gate_request(policy, context, now_user=None, event=None, stage='animus-lan-normal-identification', order=10):
+def gate_request(policy, context, now_user=None, event=None, stage='animus-lan-normal-identification', order=10,
+                 method='GET', headers=None):
     binding = NS(stage=NS(name=stage), order=order, target_id=UUID(FLOW))
     plan = NS(flow_pk=FLOW, bindings=[binding], context=context)
-    http = NS(session={SESSION_KEY: plan, SESSION_GET: {'next': authorize_url()}},
+    http = NS(method=method, headers=headers or {}, session={SESSION_KEY: plan, SESSION_GET: {'next': authorize_url()}},
               user=now_user or user(None, is_authenticated=False), event=event)
     pending = context.get('pending_user')
     return NS(http_request=http, user=pending or http.user, context={'flow_plan': plan}, obj=None), plan
@@ -874,15 +1021,195 @@ class GateTests(unittest.TestCase):
             self.assertIs(expression('denied-notice-policy')(NS(http_request=None, context={})), False)
 
 
+class GuessLimitTests(unittest.TestCase):
+    """2026-12-23: ten sent password forms per connection in any 15 minutes."""
+
+    def setUp(self):
+        CACHE.reset()
+        DATABASE.__init__()
+
+    def send(self, address, method='POST', context=None, request=None, headers=None):
+        request = request or gate_request('entry-gate-policy', {} if context is None else context, method=method,
+                                          headers=headers)[0]
+        with stock_imports(), patch('time.time', return_value=1000):
+            return expression('entry-gate-policy', ak_client_ip=ipaddress.ip_address(address))(request)
+
+    def test_ten_sent_forms_pass_and_the_eleventh_does_not(self):
+        self.assertEqual([self.send('192.0.2.1') for _ in range(12)], [True] * 10 + [False] * 2)
+        self.assertEqual(set(CACHE.rows), {f'animus-lan/password-try/192.0.2.1/{n}' for n in range(10)})
+        # The store cuts the expiry to whole seconds: 901 is never less than 900 s.
+        self.assertEqual(set(CACHE.rows.values()), {901})
+        self.assertIs(self.send('192.0.2.2'), True)  # another connection
+        # A slot is free again on its own, not with the others.
+        del CACHE.rows['animus-lan/password-try/192.0.2.1/4']
+        self.assertEqual([self.send('192.0.2.1'), self.send('192.0.2.1')], [True, False])
+
+    def test_a_refused_try_costs_one_read_and_writes_nothing(self):
+        for _ in range(10):
+            self.send('192.0.2.1')
+        rows, CACHE.calls, CACHE.reads = dict(CACHE.rows), [], 0
+        for _ in range(50):
+            self.assertIs(self.send('192.0.2.1'), False)
+        self.assertEqual((CACHE.rows, CACHE.calls, CACHE.reads), (rows, [], 50))
+
+    def at_once(self, count=30):
+        results, barrier = [], threading.Barrier(count)
+        evaluate = expression('entry-gate-policy', ak_client_ip=ipaddress.ip_address('192.0.2.1'))
+
+        def one():
+            request = gate_request('entry-gate-policy', {}, method='POST')[0]
+            barrier.wait()
+            results.append(evaluate(request))
+        with stock_imports(), patch('time.time', return_value=1000):
+            threads = [threading.Thread(target=one) for _ in range(count)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        return results.count(True), results.count(False), len(CACHE.rows)
+
+    def test_thirty_at_once_claim_exactly_ten(self):
+        self.assertEqual(self.at_once(), (10, 20, 10))  # inside a thread the rule still finds the main process
+
+    def test_thirty_at_once_over_expired_rows_claim_exactly_ten(self):
+        slots = [f'animus-lan/password-try/192.0.2.1/{n}' for n in range(10)]
+        for stale in (slots, slots[:5]):
+            for _ in range(5):
+                CACHE.reset()
+                CACHE.stale = set(stale)
+                CACHE.rows = {slot: 901 for slot in slots if slot not in stale}
+                valid = len(CACHE.rows)
+                self.assertEqual(self.at_once(), (10 - valid, 20 + valid, 10))
+
+    def test_the_claim_is_one_locked_step_per_connection(self):
+        self.send('192.0.2.1')
+        self.send('2001:db8::1')
+        locks = [params[0] for sql, params in DATABASE.log if 'pg_advisory_xact_lock(hashtextextended(%s, 0))' in sql]
+        self.assertEqual(locks, ['animus-lan/password-try/192.0.2.1/', 'animus-lan/password-try/2001:db8::/64/'])
+        self.assertEqual(DATABASE.log[0], ("SET LOCAL lock_timeout = '3s'", ()))
+        self.assertTrue(DATABASE.here.durable)
+        self.assertIsNone(DATABASE.here.held)  # ended with the rule, so before the password is checked
+        with DATABASE.atomic():  # another connection's lock is held: no waiting for it
+            DATABASE.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))', ['animus-lan/password-try/192.0.2.1/'])
+            other = []
+            thread = threading.Thread(target=lambda: other.append(self.send('192.0.2.2')))
+            thread.start()
+            thread.join(5)
+            self.assertEqual(other, [True])
+
+    def test_waiting_too_long_or_an_outer_transaction_refuses(self):
+        DATABASE.timeout = True
+        self.assertIs(self.send('192.0.2.1'), False)
+        DATABASE.timeout = False
+        with DATABASE.atomic():
+            self.assertIs(self.send('192.0.2.1'), False)
+        self.assertEqual(CACHE.calls, [])
+
+    def test_a_claim_the_store_refuses_is_a_refusal(self):
+        CACHE.lost = {'animus-lan/password-try/192.0.2.1/0'}
+        self.assertIs(self.send('192.0.2.1'), False)
+        self.assertEqual(len(CACHE.calls), 1)
+
+    def test_a_form_from_another_website_is_refused_and_claims_nothing(self):
+        self.assertIs(self.send('192.0.2.1', headers={'Sec-Fetch-Site': 'cross-site'}), False)
+        self.assertEqual((CACHE.calls, CACHE.reads, DATABASE.log), ([], 0, []))
+        for value in ('same-origin', 'same-site', 'none'):
+            self.assertIs(self.send('192.0.2.1', headers={'Sec-Fetch-Site': value}), True)
+        self.assertEqual(len(CACHE.rows), 3)
+
+    def test_a_name_of_an_earlier_form_is_forgotten_whatever_happens_next(self):
+        for _ in range(9):
+            self.send('192.0.2.1')
+        for method, passes in (('GET', True), ('POST', True), ('POST', False)):
+            context = {'pending_user': user(None), 'pending_user_identifier': 'nobody'}
+            self.assertIs(self.send('192.0.2.1', method=method, context=context), passes)
+            self.assertFalse({'pending_user', 'pending_user_identifier'} & set(context))
+
+    def test_opening_the_page_claims_nothing(self):
+        for method in ('GET', 'HEAD', 'OPTIONS'):
+            self.assertIs(self.send('192.0.2.1', method=method), True)
+        self.assertEqual((CACHE.calls, CACHE.reads), ([], 0))
+
+    def test_the_claim_comes_before_every_other_check(self):
+        for context in ({'user_switch_add_user': True}, {'is_restored': True}, {'auth_method': 'password'}):
+            self.assertIs(self.send('192.0.2.1', context=context), False)
+        self.assertEqual(len(CACHE.rows), 3)
+        source = BY_ID['entry-gate-policy']['attrs']['expression']
+        first = [line.strip() for line in source.splitlines() if line.strip() and not line.strip().startswith('#')]
+        self.assertEqual(first[:6], [
+            'try:', 'for key in ("pending_user", "pending_user_identifier"):',
+            'request.context["flow_plan"].context.pop(key, None)',
+            'if request.http_request.method not in ("GET", "HEAD", "OPTIONS"):',
+            'if request.http_request.headers.get("Sec-Fetch-Site") == "cross-site":', 'return False'])
+        for later in ('import multiprocessing', 'hub_p1_execution', 'plan = '):
+            self.assertLess(source.index('cache.add('), source.index(later))
+
+    def test_connections(self):
+        def key(address):
+            CACHE.reset()
+            self.assertIs(self.send(address), True)
+            (found,), = [CACHE.rows]
+            return found.removeprefix('animus-lan/password-try/').rsplit('/', 1)[0]
+        self.assertEqual(key('192.0.2.7'), '192.0.2.7')
+        self.assertEqual(key('::ffff:192.0.2.7'), '192.0.2.7')
+        for address in ('2001:db8:0:1::1', '2001:db8:0:1:ffff:ffff:ffff:ffff', '2001:DB8:0:1::2%eth0'):
+            self.assertEqual(key(address), '2001:db8:0:1::/64')
+        self.assertEqual(key('2001:db8:0:2::1'), '2001:db8:0:2::/64')
+        self.assertEqual(key('::1'), '::/64')
+
+    def test_without_a_usable_address_a_form_is_refused(self):
+        for address in ('255.255.255.255', '::ffff:255.255.255.255'):
+            self.assertIs(self.send(address), False)
+            self.assertIs(self.send(address, method='GET'), True)  # opening the page is not a try
+        with stock_imports():  # no address at all: the name does not exist in the rule
+            self.assertIs(expression('entry-gate-policy')(gate_request('entry-gate-policy', {}, method='POST')[0]), False)
+        self.assertEqual(CACHE.calls, [])
+
+    def test_a_failing_store_refuses(self):
+        with patch.object(CACHE, 'get_many', side_effect=RuntimeError):
+            self.assertIs(self.send('192.0.2.1'), False)
+        with patch.object(CACHE, 'add', return_value=False):  # what the store returns on a database error
+            self.assertIs(self.send('192.0.2.1'), False)
+
+    def test_only_the_password_page_is_limited_and_only_by_connection(self):
+        limited = [e.get('id') for e in ENTRIES if 'password-try' in str((e.get('attrs') or {}).get('expression'))]
+        self.assertEqual(limited, ['entry-gate-policy'])
+        source = BY_ID['entry-gate-policy']['attrs']['expression']
+        claim = source[:source.index('import multiprocessing')]
+        for name in ('username', 'uid_field', 'pending_user', 'session'):
+            self.assertNotIn(name, claim.split('if request.http_request.method', 1)[1])
+        self.assertFalse([e for e in ENTRIES if 'reputation' in e['model']])
+
+
+class CodePageTests(unittest.TestCase):
+    """The code page is skipped only when this sign-in identified nobody."""
+
+    def rule(self, context, **http):
+        request = NS(context={'flow_plan': NS(context=context), **context}, http_request=NS(**http))
+        return expression('code-page-policy')(request)
+
+    def test_shown_only_to_a_stored_person_of_this_plan(self):
+        self.assertIs(self.rule({'pending_user': user()}), True)
+        self.assertIs(self.rule({'pending_user': user(None)}), False)  # after a wrong user name
+        self.assertIs(self.rule({}), False)
+        # Somebody signed in before is not a person of this sign-in.
+        self.assertIs(self.rule({}, user=user()), False)
+
+    def test_its_own_failure_is_an_error_not_a_false(self):
+        # It must reach Authentik as an error, where failure_result true keeps the page.
+        with self.assertRaises(KeyError):
+            expression('code-page-policy')(NS(context={}))
+        self.assertNotIn('try:', BY_ID['code-page-policy']['attrs']['expression'])
+
+
 class RedesignRollbackTests(unittest.TestCase):
-    """The rollback chain: 2026-11-23 rollback = deployed c693d82 + added removals only."""
+    """The rollback chain: 2026-11-23 rollback = deployed d712bb8 + added removals only."""
 
     def test_rollback_is_the_deployed_blueprint_plus_added_entries_only(self):
         text = REDESIGN_ROLLBACK.read_text()
         self.assertTrue(text.startswith('# ROLLBACK of the 2026-11-23 P1 sign-in redesign.'))
         body = text[text.index('# Application issuance is CLOSED by default.'):]
-        deployed = subprocess.run(['git', '-C', str(STACK), 'show', 'c693d82:stacks/ct-animus/blueprints/alkion-lan.yaml'],
-                                  capture_output=True, text=True, check=True).stdout
+        deployed = at_commit('d712bb8')
         self.assertEqual(hashlib.sha256(deployed.encode()).hexdigest(), DEPLOYED_SHA256)
         old, new = deployed.splitlines(), body.splitlines()
         inserted = []
@@ -923,8 +1250,64 @@ class RedesignRollbackTests(unittest.TestCase):
 
     def test_only_the_blueprint_lives_in_the_watched_directory(self):
         self.assertEqual({path.name for path in (STACK / 'blueprints').iterdir()}, {'alkion-lan.yaml'})
-        for rollback in (ROLLBACK, REDESIGN_ROLLBACK):
+        for rollback in (ROLLBACK, REDESIGN_ROLLBACK, ACCESS_ROLLBACK):
             self.assertEqual(rollback.parent, STACK / 'rollback')
+
+
+class AccessRollbackTests(unittest.TestCase):
+    """2026-12-23 rollback = the blueprint deployed before (153c1be) + the removal of the code page's rule."""
+
+    def test_rollback_is_the_blueprint_of_before_plus_two_entries(self):
+        before = at_commit(BEFORE_ACCESS)
+        self.assertEqual(hashlib.sha512(before.encode()).hexdigest(), BEFORE_ACCESS_SHA512)
+        text = ACCESS_ROLLBACK.read_text()
+        self.assertTrue(text.startswith('# ROLLBACK of the 2026-12-23 public access setup'))
+        body = text[text.index('# P1 sign-in, 2026-11-23 redesign'):]
+        start = body.index("  # Way back: the code page has no rule of its own again.\n")
+        end = body.index('  - model: authentik_flows.flowstagebinding\n    identifiers: {target: !KeyOf normal-flow, '
+                         'stage: !KeyOf totp-validation, order: 30}\n    attrs: {evaluate_on_plan: true')
+        self.assertEqual(body[:start] + body[end:], before)
+        added = yaml.load('entries:\n' + body[start:end], Loader=Loader)['entries']
+        policy = Tag('!Find', ['authentik_policies_expression.expressionpolicy', ['name', 'animus-lan-code-page']])
+        self.assertEqual(added, [
+            {'model': 'authentik_flows.flowstagebinding', 'id': 'rb-code-binding', 'attrs': {'policy_engine_mode': 'any'},
+             'identifiers': {'target': Tag('!KeyOf', 'normal-flow'), 'stage': Tag('!KeyOf', 'totp-validation'), 'order': 30}},
+            {'model': 'authentik_policies.policybinding', 'state': 'absent',
+             'conditions': [Tag('!Find', ['authentik_policies.policybinding', ['target', Tag('!KeyOf', 'rb-code-binding')],
+                                          ['policy', policy], ['order', 0]])],
+             'identifiers': {'target': Tag('!KeyOf', 'rb-code-binding'), 'policy': policy, 'order': 0}}])
+
+    def test_rollback_leaves_nothing_of_the_new_setup(self):
+        text = ACCESS_ROLLBACK.read_text()
+        self.assertNotIn('!Env', text)
+        self.assertNotIn('password-try', text)
+        for flow in ('normal-flow', 'authorization-flow', 'enrollment-flow', 'repair-flow'):
+            wanted = final_bindings(yaml.load(at_commit(BEFORE_ACCESS), Loader=Loader), flow)
+            if flow == 'normal-flow':
+                wanted['totp-validation', 30]['policy_engine_mode'] = 'any'
+            self.assertEqual(final_bindings(ACCESS_ROLLBACK_DOCUMENT, flow), wanted)
+        # Every binding the new setup changes or adds is reset: nothing else differs in kind.
+        changed = {key for key, value in final_bindings(DOCUMENT, 'normal-flow').items()
+                   if value != final_bindings(ACCESS_ROLLBACK_DOCUMENT, 'normal-flow')[key]}
+        self.assertEqual(changed, {('totp-validation', 30)})
+
+    def test_rollback_sets_every_value_the_new_setup_sets(self):
+        def values(document):
+            """What a file sets, per object; the last entry of an object wins."""
+            found = {}
+            for entry in document['entries']:
+                if entry.get('state') != 'absent':
+                    found.setdefault((entry['model'], repr(entry['identifiers'])), {}).update(entry.get('attrs') or {})
+            return found
+        new, back = values(DOCUMENT), values(ACCESS_ROLLBACK_DOCUMENT)
+        self.assertEqual([key for key in new if key not in back and 'code-page' not in repr(key)], [])
+        for key in new.keys() & back.keys():
+            self.assertEqual(new[key].keys() - back[key].keys(), set(), key)
+        page = back['authentik_stages_identification.identificationstage', "{'name': 'animus-lan-normal-identification'}"]
+        self.assertIs(page['show_matched_user'], False)
+        notice = back['authentik_stages_deny.denystage', "{'name': 'animus-lan-normal-denied'}"]
+        self.assertEqual(notice['deny_message'], "Sign-in couldn't be completed. Go back to Alkion and tap Connect again.")
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=1)

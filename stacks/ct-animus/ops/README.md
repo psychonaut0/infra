@@ -120,17 +120,81 @@ CT from the stack directory, with the forward and rollback values recorded in th
 
 ```sh
 ops/check-alkion-lan-drift --db-container "$(docker compose ps -q auth-postgres)" \
+  --setting-from "$(docker compose ps -q auth-server)" \
+  --setting-from "$(docker compose ps -q auth-worker)" \
   --expect-sha512 FORWARD_SHA512 --expect-sha512 ROLLBACK_SHA512
 ```
 
 It reads through `docker exec` and `psql` as the `authentik` role over the local
 socket, with `default_transaction_read_only=on`; it reads no password and prints no
-secret. Exit 0 is PASS, 1 lists each difference, 2 means it could not run. It needs
+secret. It also compares the provider's list of return addresses. The website's address
+comes from `ANIMUS_ACCOUNT_RETURN_ADDRESS`, so `--setting-from` names the two containers
+that read it; the check prints how many addresses it expects, never one of them, and
+refuses to run without the option while the blueprint uses the setting.
+
+It reports every application, every provider of any kind and every source that the
+blueprint does not declare, by name; only Authentik's own source `authentik-built-in` is
+expected. The ingress lets every client in to the authorize and token addresses, so
+whatever is added on the admin pages is reachable from the internet at once, before the
+next daily run reports it. **Known limit:** the settings of the stages are not compared,
+for example `show_matched_user` or the text of the refusal. A stage changed on the admin
+pages stays unnoticed until the blueprint is applied again.
+
+Exit 0 is PASS, 1 lists each difference, 2 means it could not run. It needs
 PyYAML on the host, or `--yaml-via <auth-worker container>` to parse the blueprint
 inside the Auth image. The expectation, residual cases and install procedure are in
 [the stack README](../README.md#install-path-drift-check-and-rollback-chain). A
 recurring run (daily timer logging PASS/FAIL to the journal) is installed on the CT
 only with the owner's GO.
+
+## Return address
+
+`ANIMUS_ACCOUNT_RETURN_ADDRESS`, set in **both** the `auth-server` and the `auth-worker`
+container, adds the website's own sign-in address to the two of the app:
+`https://<host>[:port]/account/callback`, lower case, nothing after it. Empty or absent
+means the app's two only. The worker reads it when it applies the blueprint, for the
+provider's list; the server reads it on every sign-in, in two rules. An address works only
+when it is in both places, so one added on Authentik's admin pages alone opens nothing, and
+neither does a value of another form. The drift check reports both.
+
+After a changed value (also after removing it):
+
+1. Restart the stack through its unit, never with raw Compose commands: the start checks
+   holds and control state and recreates every container with the new value.
+
+   ```sh
+   systemctl stop animus-stack.service
+   python3 check-config.py --inspect-image
+   systemctl start animus-stack.service
+   ```
+
+2. Apply the setup once **with its stored context**: in the Authentik admin interface,
+   Customization > Blueprints, the instance with the path `ct-animus/alkion-lan.yaml`,
+   **Apply**. Without the interface, this sends the same task to the worker:
+
+   ```sh
+   docker compose exec -T auth-worker ak shell -c '
+   from authentik.blueprints.models import BlueprintInstance
+   from authentik.blueprints.v1.tasks import apply_blueprint
+   instance = BlueprintInstance.objects.get(path="ct-animus/alkion-lan.yaml")
+   apply_blueprint.send_with_options(args=(instance.pk,), rel_obj=instance)'
+   ```
+
+3. Run the drift check. It must pass, with three return addresses when the value is set
+   and two when it is not. Until step 2 has finished, up to a minute, it reports the
+   difference.
+
+Don't edit the instance itself (its context, for example) while an apply runs: the apply
+ends by saving the whole instance as it was at its start, and the edit is lost.
+
+**Never use `ak apply_blueprint`.** It ignores the instance's stored context, so the file
+falls back to its closed profile and nobody can sign in until step 2 is done again. The
+drift check reports that state too. A restart alone does not apply a changed value: the
+file itself is the same, and the worker only applies a file that changed.
+
+To go back to the setup from before 2026-12-23, apply
+`rollback/alkion-lan-20261223-rollback.yaml` **before** the old `alkion-lan.yaml` or the old
+image comes back. The old file straight over the new state refuses every sign-in.
 
 ## Backup and monitoring installation
 
