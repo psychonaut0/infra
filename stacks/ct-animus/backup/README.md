@@ -128,11 +128,11 @@ machine and the Proxmox host. A sign-in on the public page is refused here. **On
 computer**, in two terminals that stay open:
 
 ```sh
-ssh -N -L 43819:127.0.0.1:43819 ct-animus
+ssh -N -L 43819:127.0.0.1:43819 root@192.168.3.20   # ct-animus
 ```
 
 ```sh
-ssh -N -D 127.0.0.1:1080 root@192.168.3.2
+ssh -N -D 127.0.0.1:1080 root@192.168.3.2           # proxmoxmain
 ```
 
 On ct-animus:
@@ -142,10 +142,10 @@ python3 ops/owner-token.py sign-in --out /etc/animus-control/operations/owner.to
 ```
 
 It prints an address and waits five minutes. **On your computer**, in a third terminal, with
-that address between the quotes:
+that address between the quotes (`brave` or `google-chrome` in the place of `chromium` do too):
 
 ```sh
-chromium --user-data-dir="$(mktemp -d)" --proxy-server=socks5://127.0.0.1:1080 'ADDRESS'
+chromium --no-first-run --user-data-dir="$(mktemp -d)" --proxy-server=socks5://127.0.0.1:1080 'ADDRESS'
 ```
 
 Sign in. The browser then says `Done. You can close this window.`, and ct-animus says
