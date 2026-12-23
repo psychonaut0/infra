@@ -35,9 +35,10 @@ from stack.env or take predecessor G as boot authority.
 Install `/etc/animus-control/operations` as UID/GID65532 mode0700 for the operator
 container's private bind mount at `/run/animus-operations`. Keep independent
 root-private originals of declarations/receipts outside that directory. The
-operator service carries the same exact trust/G and read-only strong-policy file
-as the API but its migration DB role; it does not listen or automatically adopt/open
-control. Validate both mounts with `check-config.py` before commissioning. Retain
+operator service carries the same G as the API but its migration DB role, and reads a
+provider registry and a strong-policy file of its own; which address each side's files
+name is in [the stack README](../README.md#the-servers-address). It does not listen or
+automatically adopt/open control. Validate both mounts with `check-config.py` before commissioning. Retain
 the actual privately qualified policy/hash with the private configuration inventory;
 file/mount checks do not parse its proof contents or replace supported private
 API/CLI strong-auth qualification. Recovery control still has exactly three keys.
@@ -154,14 +155,11 @@ Install the fixed `backup-check.sh` wrapper with its updated existing unit: the
 private fleet credential file uses shell export syntax and must be sourced by
 that wrapper. This does not itself run a repository check or change retention.
 
-Gatus additions use its existing Telegram credentials and Caddy status server.
-They distinguish API route/process liveness, canonical provider metadata, DB and
-provider service health, matching recovery authority, source/receiver disk,
-collection freshness, recent authenticated read and verified off-host protection.
-No new CT listener, provider account, grant or token-refresh automation is added.
+The home monitor has no entries for these receipts, so nothing alarms on them; what it
+does watch is under [Alarms](#alarms). Adding such entries belongs to the reviewed
+installation of the collector, once it writes the files.
 Root and spool/staging storage require >=1GiB free and <=85% utilization.
-Ordinary faults alert after3x1min failures; a stopped collector can take <=18min
-because the independent stale check runs every15min. Backup age limit is24h.
+Backup age limit is24h.
 
 ## Daily authenticated-read duty
 
@@ -190,3 +188,129 @@ Intentional closed recovery is separately visible and cannot satisfy this bit.
 This is recent evidence with <=24h+alert-delay detection, not continuous login
 qualification. Prove actual-read, failed-read, expiry, failure and resolved alert
 receipts before relying on this monitoring policy.
+
+## Alarms
+
+The home monitor (Gatus on ct-mgmt, `http://status.lan`) sends them over Telegram. Its
+entries are in `stacks/ct-mgmt/gatus/config.yaml`, its private settings in
+`/opt/stacks/ct-mgmt/gatus/.env` (root, 0600; see `gatus/.env.example`). This machine
+sends one report every hour. The message names the entry.
+
+| Entry, all `Animus …` | What it asks | Told after |
+| --- | --- | --- |
+| `hub at home` | `http://hub.lan/healthz` | 3 failed looks, 1 a minute |
+| `hub public` | `https://hub.<domain>/healthz` | 3 failed looks, 1 a minute |
+| `login public` | the login's description at `auth.<domain>`, with the public issuer | 3 failed looks, 1 a minute |
+| `closed: login admin page`, `closed: login admin API`, `closed: default login flow` | three places on `auth.` get the gate's 403 | 3 failed looks, 1 in 5 minutes |
+| `closed: system info` | `/v1/system/info` on `hub.` gets the gate's 404 | the same |
+| `closed: plain HTTP` | `http://hub.<domain>/healthz` gets 403 (Cloudflare's rule, else the gate) | the same |
+| `new notice: authentik`, `… Caddy`, `… cloudflared` | the newest security notice of the project is the one in the settings | the first look that sees another, 1 in 6 hours |
+| `notice list: authentik`, `… Caddy`, `… cloudflared` | that list can be read | 4 failed looks, 18 to 24 hours |
+| `hourly report` | the report of this machine arrives and is good | a bad one at once; a missing one 1 h 40 to 3 h 20 after the last |
+
+A redirect, a 5xx and no answer are failures of a closed place too. An alarm is told once,
+and again after the monitor has been restarted while it lasts: it keeps nothing.
+
+### What to do
+
+**Both `hub` entries.** Both red: the server or the machine is down; look at
+`systemctl status animus-stack.service` here. Only the public ones red: the way to it is
+broken, or closed by you: `/usr/local/lib/animus-door/door.py status`, then the home line
+and Cloudflare's status. With the door closed, `hub public`, `login public` and the four
+closed paths are all told; plain HTTP stays green, because Cloudflare refuses it first.
+
+**A closed place, while the public names answer.** Something is open that must not be, or
+the refusal is no longer the gate's. Close the door
+(`/usr/local/lib/animus-door/door.py close`), compare the installed
+`/usr/local/lib/animus-door/Caddyfile` with `gate/Caddyfile`, run `gate/check-all.sh` on a
+workstation, and open again when the cause is gone. **Plain HTTP** alone: look at the zone's
+rules at Cloudflare; "Always Use HTTPS" there turns the refusal into a redirect.
+
+**A new notice.** The message's condition shows the new ID first; read it at
+`https://github.com/OWNER/REPO/security/advisories/ID` (`goauthentik/authentik`,
+`caddyserver/caddy`, `cloudflare/cloudflared`). The `(INVALID)` in the message is part of
+the condition. If it can be used without a login, update within 2 days or close the door
+until you have; otherwise update within 2 weeks. A notice that doesn't touch this
+installation is handled by reading it. Then change that project's line in `gatus/.env` and
+create the monitor anew, on ct-mgmt:
+
+```sh
+cd /opt/stacks/ct-mgmt && docker compose up -d --force-recreate gatus
+```
+
+A restart is not enough: the settings are read when the container is created. Until the
+line is changed the alarm comes back after every restart. Only the newest notice is
+compared, and projects often publish several at once: read the project's list back to the
+ID you had before you write the new one.
+
+**A notice list.** Open the list in a browser
+(`https://api.github.com/repos/OWNER/REPO/security-advisories`). Gone by itself after a
+rate limit; a moved project needs a new address in `config.yaml`. Meanwhile read the
+project's Security page by hand.
+
+**The hourly report.** Telegram only says that it is bad or missing. The reason is under
+the entry on `http://status.lan` and in `journalctl -u animus-report.service -n 20` here.
+
+| Reason | What to do |
+| --- | --- |
+| `too many failed sign-ins` | Ten or more in the last hour. In Authentik's admin pages, Events, filter "Login Failed": from where, which name. Your own typing: it ends by itself. Somebody else: close the door. A refused **code** means that the password was right: change it at once. |
+| `the login's event list can't be read` | `docker ps`: is `ct-animus-auth-postgres-1` up and healthy? |
+| `the setup check failed` | `journalctl -u alkion-lan-drift.service -n 50` lists the differences. A change you don't know: close the door first. After the repair: `systemctl start alkion-lan-drift.service`. |
+| `the setup check has not run`, `… older than 26 hours` | `systemctl status alkion-lan-drift.timer`, then start the service once. |
+| `the setup check is unknown`, `… can't be asked` | Its units are gone or systemd doesn't answer: `systemctl daemon-reload`, `systemctl status alkion-lan-drift.service`. |
+| `the setup check is still running` | It takes seconds. `systemctl status alkion-lan-drift.service`. |
+| no report at all | This machine or `animus-report.timer` is off, ct-mgmt can't be reached, or the token differs: the journal then says `HTTP 401`. |
+
+## Hourly report
+
+`send-animus-report` counts the login's failed sign-ins of the last hour (wrong password,
+unknown name, wrong code) in Authentik's event list, read-only, and takes the last result
+of `alkion-lan-drift.service` from systemd. Under ten and a passed check younger than 26
+hours are good; anything it can't find out is bad. It sends no name, address or token, and
+the token is never on a command line or in the journal. The way to ct-mgmt is plain HTTP
+inside the home network.
+
+Its address and token are in `secrets/report.env` (root, 0600), which the nightly copy
+takes. To install, or again after a restore, as root from `/opt/stacks/ct-animus`
+(`infra deploy` refuses this machine, so copy the `ops/` files here first):
+
+```sh
+install -m 0600 -o root -g root ops/report.env.example secrets/report.env   # not after a restore
+# set REPORT_TOKEN in it to ANIMUS_REPORT_TOKEN of gatus/.env on ct-mgmt
+install -m 0644 ops/animus-report.service ops/animus-report.timer /etc/systemd/system/
+install -d /etc/systemd/system/alkion-lan-drift.timer.d
+install -m 0644 ops/alkion-lan-drift-after-boot.conf /etc/systemd/system/alkion-lan-drift.timer.d/after-boot.conf
+systemctl daemon-reload
+systemctl restart alkion-lan-drift.timer
+systemctl start alkion-lan-drift.service
+systemctl enable --now animus-report.timer
+systemctl start animus-report.service
+journalctl -u animus-report.service -n 3   # "report sent: good"
+```
+
+The drop-in runs the setup check 3 minutes after a start of the machine as well: systemd
+forgets results at a restart, and the report would call the check missing until midnight.
+
+### Try each alarm once
+
+Nothing here changes the server or the login. The monitor forgets its alarms when it is
+created anew, so those ended that way send no "resolved".
+
+| Alarm | How |
+| --- | --- |
+| the seven entries that use the public names | In `gatus/.env` set `ANIMUS_PUBLIC_DOMAIN=invalid.invalid`, create the monitor anew, wait 20 minutes, put the domain back. |
+| the three notices | Set the three `ANIMUS_HANDLED_…` to `GHSA-0000-0000-0000`, create anew: told at once. Put them back. |
+| the three notice lists | In `config.yaml` on ct-mgmt only: `sed -i 's/interval: 6h/interval: 1m/; s/api\.github\.com/api.github.invalid/' gatus/config.yaml`, create anew, wait 5 minutes, then copy the file from the repository back and create anew. |
+| `hub at home` | The same way: `sed -i 's#hub.lan/healthz#hub.lan/alarm-test#' gatus/config.yaml`, wait 5 minutes, put the file back. |
+| a bad report | Here: `ops/send-animus-report --db-container no-such-container`, then `systemctl start animus-report.service` for the good one. |
+| a missing report | Here: `systemctl stop animus-report.timer`; told within 3 h 20 of the last report. Then `systemctl start animus-report.timer` and the service once. |
+
+Closing the door once, as at the switch, shows the public entries with their real cause.
+
+### Checks
+
+```sh
+python3 ops/test_send_animus_report.py     # the program, offline
+python3 ops/check-report-events.py         # its count in a real Authentik database (Docker)
+python3 ../ct-mgmt/gatus/check_animus.py   # every alarm in the real Gatus (Docker, PyYAML)
+```
