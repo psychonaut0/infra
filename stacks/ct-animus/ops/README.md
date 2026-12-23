@@ -119,17 +119,56 @@ CT from the stack directory, with the forward and rollback values recorded in th
 
 ```sh
 ops/check-alkion-lan-drift --db-container "$(docker compose ps -q auth-postgres)" \
+  --setting-from "$(docker compose ps -q auth-server)" \
+  --setting-from "$(docker compose ps -q auth-worker)" \
   --expect-sha512 FORWARD_SHA512 --expect-sha512 ROLLBACK_SHA512
 ```
 
 It reads through `docker exec` and `psql` as the `authentik` role over the local
 socket, with `default_transaction_read_only=on`; it reads no password and prints no
-secret. Exit 0 is PASS, 1 lists each difference, 2 means it could not run. It needs
+secret. It also compares the provider's list of return addresses. The website's address
+comes from `ANIMUS_ACCOUNT_RETURN_ADDRESS`, so `--setting-from` names the two containers
+that read it; the check prints how many addresses it expects, never one of them, and
+refuses to run without the option while the blueprint uses the setting. Exit 0 is PASS, 1 lists each difference, 2 means it could not run. It needs
 PyYAML on the host, or `--yaml-via <auth-worker container>` to parse the blueprint
 inside the Auth image. The expectation, residual cases and install procedure are in
 [the stack README](../README.md#install-path-drift-check-and-rollback-chain). A
 recurring run (daily timer logging PASS/FAIL to the journal) is installed on the CT
 only with the owner's GO.
+
+## Return address
+
+`ANIMUS_ACCOUNT_RETURN_ADDRESS`, set in **both** the `auth-server` and the `auth-worker`
+container, adds the website's own sign-in address to the two of the app:
+`https://<host>[:port]/account/callback`, lower case, nothing after it. Empty or absent
+means the app's two only. The worker reads it when it applies the blueprint, for the
+provider's list; the server reads it on every sign-in, in two rules. An address works only
+when it is in both places, so one added on Authentik's admin pages alone opens nothing, and
+neither does a value of another form. The drift check reports both.
+
+After a changed value (also after removing it):
+
+1. Recreate both containers, so that both have the new value:
+   `docker compose up -d --no-deps auth-server auth-worker`.
+2. Apply the setup once **with its stored context**: in the Authentik admin interface,
+   Customization > Blueprints, the instance with the path `ct-animus/alkion-lan.yaml`,
+   **Apply**. Without the interface, this sends the same task to the worker:
+
+   ```sh
+   docker compose exec -T auth-worker ak shell -c '
+   from authentik.blueprints.models import BlueprintInstance
+   from authentik.blueprints.v1.tasks import apply_blueprint
+   instance = BlueprintInstance.objects.get(path="ct-animus/alkion-lan.yaml")
+   apply_blueprint.send_with_options(args=(instance.pk,), rel_obj=instance)'
+   ```
+
+3. Run the drift check. It must pass, with three return addresses when the value is set
+   and two when it is not. Until step 2 has finished it reports the difference.
+
+**Never use `ak apply_blueprint`.** It ignores the instance's stored context, so the file
+falls back to its closed profile and nobody can sign in until step 2 is done again. The
+drift check reports that state too. A restart alone does not apply a changed value: the
+file itself is the same, and the worker only applies a file that changed.
 
 ## Backup and monitoring installation
 

@@ -31,7 +31,7 @@ PATH = "ct-animus/alkion-lan.yaml"
 CONTEXT = {"animus_issuance_profile": "owner-commissioning"}
 # Fault injection targets (policy names); restored by re-applying the installed file.
 INJECTABLE = {"animus-lan-entry-gate", "animus-lan-login-gate", "animus-lan-denied-notice",
-              "animus-lan-application", "animus-lan-pkce"}
+              "animus-lan-application", "animus-lan-pkce", "animus-lan-code-page"}
 # name: (normal group member, superuser, active, has TOTP)
 ELIGIBLE = (True, False, True, True)
 USERS = {
@@ -44,8 +44,11 @@ USERS = {
     "p1g-redir": ELIGIBLE, "p1g-deact": ELIGIBLE, "p1g-deact-b": ELIGIBLE, "p1g-switch-a": ELIGIBLE, "p1g-switch-b": ELIGIBLE,
     "p1g-res-a": ELIGIBLE, "p1g-res-nogroup": (False, False, True, True), "p1g-across-a": ELIGIBLE,
     "p1g-across-b": ELIGIBLE, "p1g-across-c": ELIGIBLE, "p1g-across-d": ELIGIBLE,
+    "pa-account": ELIGIBLE, **{"pa-limit-" + name: ELIGIBLE for name in (
+        "session", "new", "right", "eleventh", "names", "network", "ipv4", "open", "address", "peer", "window")},
 }
 NORMAL = "animus-lan-normal"
+WINDOW_SLOTS = "animus-lan/password-try/2001:db8:ffff:c::/64/"  # the /64 of actor.py's WINDOW
 
 
 def bindings(slug):
@@ -360,6 +363,43 @@ def logins(names):
     return {"logins": out}
 
 
+def add_redirect(address):
+    """What an admin would do on the provider's page: one more strict return address."""
+    from authentik.providers.oauth2.models import OAuth2Provider
+    provider = OAuth2Provider.objects.get(name="Alkion LAN commissioning")
+    provider._redirect_uris = [*provider._redirect_uris, {**provider._redirect_uris[0], "url": address}]
+    provider.save()
+    return {"return_addresses": len(provider._redirect_uris)}
+
+
+def failed_logins():
+    """Per made-up user of the guess limit: failed passwords Authentik recorded, i.e. looked
+    at, and from how many client addresses. Then how many slots are stored in all."""
+    from authentik.events.models import Event, EventAction
+    from django_postgres_cache.models import CacheEntry
+    out = {name: [0, set()] for name in USERS if name.startswith("pa-limit-")}
+    for event in Event.objects.filter(action=EventAction.LOGIN_FAILED):
+        entry = out.get(event.context.get("username"))
+        if entry:
+            entry[0] += 1
+            entry[1].add(event.client_ip)
+    return {"failed_logins": {name: {"events": n, "addresses": len(seen)} for name, (n, seen) in out.items()},
+            "slots_stored": CacheEntry.objects.filter(cache_key__contains="animus-lan/password-try/").count()}
+
+
+def age_slots(seconds, limit):
+    """Move the stored end of some still running slots of WINDOW into the past or towards it."""
+    from datetime import timedelta
+    from django.utils.timezone import now
+    from django_postgres_cache.models import CacheEntry
+    rows = CacheEntry.objects.filter(cache_key__contains=WINDOW_SLOTS, expires__gt=now()).order_by("cache_key")[:limit]
+    left = []
+    for row in rows:
+        left.append(round((row.expires - now()).total_seconds()))
+        CacheEntry.objects.filter(pk=row.pk).update(expires=row.expires - timedelta(seconds=seconds))
+    return {"aged": len(left), "by_seconds": seconds, "seconds_left_before": [min(left), max(left)] if left else []}
+
+
 def sessions():
     """Authenticated-session owners (usernames only, synthetic)."""
     from authentik.core.models import AuthenticatedSession
@@ -382,6 +422,12 @@ elif PHASE.startswith("logins:"):
     out = logins(PHASE.removeprefix("logins:"))
 elif PHASE.startswith("brand:"):
     out = brand(PHASE.removeprefix("brand:"))
+elif PHASE.startswith("add-redirect:"):
+    out = add_redirect(PHASE.removeprefix("add-redirect:"))
+elif PHASE.startswith("age-slots:"):
+    out = age_slots(*(int(part) for part in PHASE.removeprefix("age-slots:").split(":")))
+elif PHASE == "failed-logins":
+    out = failed_logins()
 elif PHASE == "redirector":
     out = redirector()
 elif PHASE == "sessions":

@@ -1,17 +1,20 @@
 #!/usr/bin/env bash
-# Isolated synthetic qualification of the 2026-11-23 P1 sign-in redesign: the deployed
-# blueprint (../../../blueprints/alkion-lan.yaml), its rollback
-# (../../../rollback/alkion-lan-20261123-rollback.yaml) and the read-only drift check
-# (../../../ops/check-alkion-lan-drift). Derived from ../flow-simplify/run.sh.
+# Isolated synthetic qualification of the P1 sign-in (redesign of 2026-11-23, public access
+# of 2026-12-23): the blueprint (../../../blueprints/alkion-lan.yaml), its rollback
+# (../../../rollback/alkion-lan-20261223-rollback.yaml), the read-only drift check
+# (../../../ops/check-alkion-lan-drift), and the way to the new Auth image and back.
 #
 # Everything runs on one fresh --internal Docker network: no published port,
 # no egress, no shared volume, no Docker socket and no contact with any real
 # instance. Users, passwords and TOTP keys are synthetic and generated per run
 # into the private state directory, which is the only writable host mount.
 #
-#   T4_STATE=/private/dir ./run.sh up
+#   T4_STATE=/private/dir ./run.sh up [new|old]           # on the new (default) or the old image
+#   T4_STATE=... ./run.sh image new|old                   # recreate server and worker on that image
+#   T4_STATE=... ./run.sh setting ADDRESS|none            # recreate both with ANIMUS_ACCOUNT_RETURN_ADDRESS
 #   T4_STATE=... ./run.sh install base|forward|rollback   # hidden file + rename, as on CT117
 #   T4_STATE=... ./run.sh apply base|forward|rollback     # install, then the explicit Apply task
+#   T4_STATE=... ./run.sh wrong-way                       # `ak apply_blueprint`, which must not be used
 #   T4_STATE=... ./run.sh seed PHASE                      # see seed.py
 #   T4_STATE=... ./run.sh drift base|forward|rollback     # the drift check against that file
 #   T4_STATE=... ./run.sh actor SET [SET ...]             # SETS: see actor.py SCENARIOS
@@ -21,7 +24,10 @@
 #
 # The worker mounts $T4_STATE/bp read-only at /blueprints/ct-animus, the CT117 path, so
 # the instance, its context, the watcher and the explicit Apply are Authentik's own.
-# `up` copies the blueprint deployed before the redesign (git c693d82) as "base".
+# `up` copies the blueprint deployed before public access (git 153c1be) as "base".
+# Optional: T4_PREFIX names the containers and the network, T4_SUBNET fixes its subnet.
+# An image is identified by its user and by the three files the backport installs, because
+# a rebuilt image has the same files but another ID.
 set -euo pipefail
 set +x
 umask 077
@@ -29,13 +35,17 @@ umask 077
 HERE=$(cd "$(dirname "$0")" && pwd)
 STACK=$(cd "$HERE/../../.." && pwd)
 REPO=$(git -C "$STACK" rev-parse --show-toplevel)
-AUTH_IMAGE=${AUTH_IMAGE:-local/animus-auth:2026.8.5-class-isolation-307b0103af3d}
-AUTH_IMAGE_ID=${AUTH_IMAGE_ID:-sha256:a662172cf4530a83982dfdea9ce5e41aebb66b9d7ade9e90cf22394e0724c38a}
+AUTH_IMAGE=${AUTH_IMAGE:-local/animus-auth:2026.8.7-class-isolation-80cd4c66c08a}
+OLD_AUTH_IMAGE=${OLD_AUTH_IMAGE:-local/animus-auth:2026.8.5-class-isolation-307b0103af3d}
+AUTH_FILES=be970df1b989483cc8f7f2728a747afa493511550d19acc9569ec2494bf58828,55831a4c44802c7fd26a6fc18024f4f6cb52a5b458c119545c5afbed4a65bbce,80cd4c66c08a5cb41438a73241b518871f8d156e8bcff9aa141a84b9749ef722
+OLD_AUTH_FILES=063d01051a97dbadb4235c573792c09b2fea965d8ebe251b0b04b3fd7307ca07,55831a4c44802c7fd26a6fc18024f4f6cb52a5b458c119545c5afbed4a65bbce,5c81b4823b1a74376d1c962297a34414f124dc4e78ddf18bdb1f66976ff7ed29
 PG_IMAGE=postgres:17.11-bookworm@sha256:839fbb5a4942a7758dd93e18b42ea5649807491a0545b5eeeb8f0b8bb11857a5
 STATE=${T4_STATE:?private state directory required}
 [[ -d "$STATE" && ! -L "$STATE" && "$(stat -c %a "$STATE")" == 700 ]] || { echo "T4_STATE must be a private 0700 directory" >&2; exit 2; }
 LOG_DRIVER=$([[ "${T4_DEBUG_LOGS:-}" == 1 ]] && echo json-file || echo none)
 DRIFT="$STACK/ops/check-alkion-lan-drift"
+PREFIX=${T4_PREFIX:-p1g}
+[[ "$PREFIX" =~ ^[a-z0-9-]{1,20}$ ]] || { echo "bad T4_PREFIX" >&2; exit 2; }
 
 name() { cat "$STATE/nonce"; }
 
@@ -43,35 +53,71 @@ source_file() {
   case "$1" in
     base) echo "$STATE/alkion-lan.base.yaml" ;;
     forward) echo "$STACK/blueprints/alkion-lan.yaml" ;;
-    rollback) echo "$STACK/rollback/alkion-lan-20261123-rollback.yaml" ;;
+    rollback) echo "$STACK/rollback/alkion-lan-20261223-rollback.yaml" ;;
     edited) echo "$STATE/alkion-lan.edited.yaml" ;;
     *) echo "unknown blueprint $1" >&2; exit 2 ;;
   esac
 }
 
 auth_env() {
-  local pg_password secret
+  local pg_password secret setting
+  setting=$(cat "$STATE/setting")
   pg_password=$(cat "$STATE/pg-password")
   secret=$(cat "$STATE/secret-key")
   printf '%s\n' "AUTHENTIK_POSTGRESQL__HOST=t4-pg" "AUTHENTIK_POSTGRESQL__NAME=authentik" \
     "AUTHENTIK_POSTGRESQL__USER=authentik" "AUTHENTIK_POSTGRESQL__PASSWORD=$pg_password" \
     "AUTHENTIK_SECRET_KEY=$secret" "AUTHENTIK_LISTEN__HTTP=0.0.0.0:9000" \
     "AUTHENTIK_WEB__BASE_URL=http://auth.lan" "AUTHENTIK_ERROR_REPORTING__ENABLED=false" \
-    "AUTHENTIK_DISABLE_UPDATE_CHECK=true" "AUTHENTIK_DISABLE_STARTUP_ANALYTICS=true" > "$STATE/auth.env"
+    "AUTHENTIK_DISABLE_UPDATE_CHECK=true" "AUTHENTIK_DISABLE_STARTUP_ANALYTICS=true" "ANIMUS_ACCOUNT_RETURN_ADDRESS=$setting" > "$STATE/auth.env"
+}
+
+image() { if [[ "$1" == old ]]; then echo "$OLD_AUTH_IMAGE"; else echo "$AUTH_IMAGE"; fi; }
+
+check_image() {
+  local files expected=$AUTH_FILES
+  if [[ "$1" == old ]]; then expected=$OLD_AUTH_FILES; fi
+  [[ "$(docker image inspect --format '{{.Config.User}}' "$(image "$1")")" == 1000 ]] \
+    || { echo "auth image identity mismatch" >&2; exit 2; }
+  files=$(docker run --rm --network none --user 1000:1000 --log-driver none --entrypoint sha256sum "$(image "$1")" \
+    /authentik/stages/authenticator_validate/challenge.py /authentik/stages/authenticator_validate/stage.py \
+    /usr/local/share/animus-authentik-backport/PROVENANCE.json | cut -d' ' -f1 | paste -sd,)
+  [[ "$files" == "$expected" ]] || { echo "auth image identity mismatch" >&2; exit 2; }
+}
+
+start_auth() {
+  # Server and worker on the image named in $STATE/image, with the setting in $STATE/setting.
+  local n common tag
+  n=$(name); tag=$(image "$(cat "$STATE/image")")
+  auth_env
+  common=(--network "$n" --user 1000:1000 --log-driver "$LOG_DRIVER" --env-file "$STATE/auth.env" --shm-size 512m
+          -v "$HERE:/t4:ro")
+  docker run -d --name "$n-worker" "${common[@]}" -v "$STATE:/state" -v "$STATE/bp:/blueprints/ct-animus:ro" "$tag" worker >/dev/null
+  docker run -d --name "$n-server" --network-alias auth-server "${common[@]}" "$tag" server >/dev/null
+  for _ in $(seq 120); do
+    [[ "$(seed ready)" == '{"ready": true}' ]] && docker exec "$n-server" ak healthcheck >/dev/null 2>&1 && return 0
+    sleep 5
+  done
+  return 1
+}
+
+restart_auth() {
+  docker rm -f -v "$(name)-server" "$(name)-worker" >/dev/null
+  start_auth || { echo '{"restarted": false}'; exit 1; }
+  printf '{"restarted": true, "image": "%s", "setting": "%s"}\n' "$(cat "$STATE/image")" "$(cat "$STATE/setting")"
 }
 
 provenance() {
   # Exact inputs of this run: commit, clean tree, and the blueprint, rollback, drift and harness files.
-  python3 - "$REPO" "$STACK" "$AUTH_IMAGE_ID" <<'PY'
+  python3 - "$REPO" "$STACK" "$(docker image inspect --format '{{.Id}}' "$(image "$(cat "$STATE/image")")")" "$(cat "$STATE/image")" <<'PY'
 import hashlib, json, subprocess, sys
-repo, stack, image = sys.argv[1:4]
+repo, stack, image, which = sys.argv[1:5]
 git = lambda *args: subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, check=True).stdout.strip()
 digest = lambda path: hashlib.sha256(open(stack + "/" + path, "rb").read()).hexdigest()
-files = {"blueprint_sha256": "blueprints/alkion-lan.yaml", "rollback_sha256": "rollback/alkion-lan-20261123-rollback.yaml",
+files = {"blueprint_sha256": "blueprints/alkion-lan.yaml", "rollback_sha256": "rollback/alkion-lan-20261223-rollback.yaml",
          "drift_sha256": "ops/check-alkion-lan-drift", "actor_sha256": "qualification/p1/redesign/actor.py",
          "seed_sha256": "qualification/p1/redesign/seed.py", "run_sha256": "qualification/p1/redesign/run.sh"}
 print(json.dumps({"up": True, "commit": git("rev-parse", "HEAD"),
-                  "tree_clean": git("status", "--porcelain", "--", stack) == "", "auth_image_id": image,
+                  "tree_clean": git("status", "--porcelain", "--", stack) == "", "auth_image_id": image, "auth_image": which,
                   **{key: digest(path) for key, path in files.items()}}, sort_keys=True))
 PY
 }
@@ -105,7 +151,8 @@ drift() {
   file=$(source_file "$1")
   for pin in base forward rollback; do pins+=(--expect-sha512 "$(sha512sum < "$(source_file "$pin")" | cut -d' ' -f1)"); done
   set +e
-  output=$(python3 -I "$DRIFT" --db-container "$(name)-pg" --blueprint "$file" "${pins[@]}" --json)
+  output=$(python3 -I "$DRIFT" --db-container "$(name)-pg" --blueprint "$file" "${pins[@]}" \
+    --setting-from "$(name)-server" --setting-from "$(name)-worker" --json)
   status=$?
   set -e
   python3 -c 'import json, sys; d = json.loads(sys.argv[1] or "{}"); d["exit"] = int(sys.argv[2]); d["against"] = sys.argv[3]; print(json.dumps(d, sort_keys=True))' \
@@ -115,32 +162,34 @@ drift() {
 case "${1:-}" in
   up)
     [[ ! -e "$STATE/nonce" ]] || { echo "state already in use" >&2; exit 2; }
-    [[ "$(docker image inspect --format '{{.Id}} {{.Config.User}}' "$AUTH_IMAGE")" == "$AUTH_IMAGE_ID 1000" ]] \
-      || { echo "auth image identity mismatch" >&2; exit 2; }
+    [[ "${2:-new}" == new || "${2:-new}" == old ]] || { echo "unknown image $2" >&2; exit 2; }
+    check_image "${2:-new}"
     docker image inspect "$PG_IMAGE" >/dev/null
-    echo "p1g-$(python3 -c 'import secrets; print(secrets.token_hex(4))')" > "$STATE/nonce"
+    echo "$PREFIX-$(python3 -c 'import secrets; print(secrets.token_hex(4))')" > "$STATE/nonce"
     python3 -c 'import secrets; print(secrets.token_hex(32))' > "$STATE/pg-password"
     python3 -c 'import secrets; print(secrets.token_urlsafe(64))' > "$STATE/secret-key"
-    git -C "$REPO" show c693d82:stacks/ct-animus/blueprints/alkion-lan.yaml > "$STATE/alkion-lan.base.yaml"
+    git -C "$REPO" show 153c1be:stacks/ct-animus/blueprints/alkion-lan.yaml > "$STATE/alkion-lan.base.yaml"
     { cat "$STACK/blueprints/alkion-lan.yaml"; echo "# p1g: an edit nobody reviewed"; } > "$STATE/alkion-lan.edited.yaml"
     chmod 0644 "$STATE/alkion-lan.base.yaml" "$STATE/alkion-lan.edited.yaml"
     install -d -m 0755 "$STATE/bp" "$STATE/signal"
-    auth_env
+    echo "${2:-new}" > "$STATE/image"; echo > "$STATE/setting"
     n=$(name)
-    docker network create --internal "$n" >/dev/null
+    docker network create --internal ${T4_SUBNET:+--subnet "$T4_SUBNET"} "$n" >/dev/null
     printf 'POSTGRES_PASSWORD=%s\nPOSTGRES_USER=authentik\nPOSTGRES_DB=authentik\n' "$(cat "$STATE/pg-password")" > "$STATE/pg.env"
     docker run -d --name "$n-pg" --network "$n" --network-alias t4-pg --log-driver none \
       --env-file "$STATE/pg.env" "$PG_IMAGE" >/dev/null
     for _ in $(seq 60); do docker exec "$n-pg" pg_isready -U authentik -d authentik >/dev/null 2>&1 && break; sleep 2; done
-    common=(--network "$n" --user 1000:1000 --log-driver "$LOG_DRIVER" --env-file "$STATE/auth.env" --shm-size 512m
-            -v "$HERE:/t4:ro")
-    docker run -d --name "$n-worker" "${common[@]}" -v "$STATE:/state" -v "$STATE/bp:/blueprints/ct-animus:ro" "$AUTH_IMAGE" worker >/dev/null
-    docker run -d --name "$n-server" --network-alias auth-server "${common[@]}" "$AUTH_IMAGE" server >/dev/null
-    for _ in $(seq 120); do
-      [[ "$(seed ready)" == '{"ready": true}' ]] && docker exec "$n-server" ak healthcheck >/dev/null 2>&1 && { provenance; exit 0; }
-      sleep 5
-    done
+    start_auth && { provenance; exit 0; }
     echo '{"up": false}'; exit 1 ;;
+  image)
+    [[ "${2:-}" == new || "${2:-}" == old ]] || { echo "unknown image" >&2; exit 2; }
+    check_image "$2"; echo "$2" > "$STATE/image"; restart_auth ;;
+  setting)
+    if [[ "${2:?address or none}" == none ]]; then echo; else echo "$2"; fi > "$STATE/setting"; restart_auth ;;
+  wrong-way)
+    # Applies the same file but knows nothing of the instance's stored context.
+    if docker exec "$(name)-worker" ak apply_blueprint ct-animus/alkion-lan.yaml >/dev/null 2>&1; then
+      echo '{"ak_apply_blueprint": "succeeded"}'; else echo '{"ak_apply_blueprint": "failed"}'; fi ;;
   install) install_blueprint "${2:?blueprint}" ;;
   apply) install_blueprint "${2:?blueprint}" > "$STATE/install.json"; seed apply | python3 -c \
     'import json, sys; d = json.loads(sys.stdin.read() or "{}"); d["install"] = json.load(open(sys.argv[1])); print(json.dumps(d, sort_keys=True))' \
@@ -152,7 +201,7 @@ case "${1:-}" in
     inputs=(-v "$STATE/users.json:/state/users.json:ro" -v "$STATE/signal:/signal:ro")
     for f in forged-login forged-full; do if [[ -f "$STATE/$f" ]]; then inputs+=(-v "$STATE/$f:/state/$f:ro"); fi; done
     docker run --rm --network "$(name)" --user 1000:1000 --log-driver none --entrypoint python \
-      -v "$HERE:/t4:ro" "${inputs[@]}" "$AUTH_IMAGE" -I /t4/actor.py "$@" \
+      -v "$HERE:/t4:ro" "${inputs[@]}" "$(image "$(cat "$STATE/image")")" -I /t4/actor.py "$@" \
       | sed -n 's/^T4ACTOR //p' ;;
   parked)
     # One actor set parks mid-ceremony until /signal/go exists; meanwhile one command runs.
@@ -169,13 +218,28 @@ case "${1:-}" in
     rm -f "$STATE/parked.json" "$STATE/parked-action.json" "$STATE/signal/go" ;;
   campaign)
     out="$STATE/results"; mkdir -m 700 "$out"
-    "$0" up > "$out/00-up.json"
+    hub=https://hub.example.org/account/callback; other=https://other.example.org/account/callback
+    "$0" up old > "$out/00-up.json"
     i=0
     # The deployed state first, exactly as on CT117: instance discovered with an empty
-    # context, then the owner-commissioning context, then the drift baseline.
+    # context, then the owner-commissioning context, then the drift baseline. Then the new
+    # image under the deployed setup, then the new setup.
     for step in "install base" "seed instance" "seed users" "actor deployed" "drift base" "seed inventory" \
+                "image new" "actor deployed" "drift base" \
                 "install forward" "seed rename-probe" "seed apply" "apply forward" "drift forward" "seed inventory"; do
       i=$((i + 1)); "$0" $step > "$out/$(printf %02d $i)-${step// /-}.json"
+    done
+    # The website's return address (ops/README.md "Return address"). Not set: refused. In
+    # the provider's list alone: refused and reported. Set but not applied: refused and
+    # reported. Applied by the task: works. Applied the wrong way: the sign-in is closed.
+    i=0
+    for step in "actor account" "seed add-redirect:$hub" "actor account" "drift forward" "seed apply" "drift forward" \
+                "setting $hub" "actor account" "drift forward" "seed apply" "actor account" "drift forward" \
+                "seed add-redirect:$other" "actor account" "drift forward" "seed apply" "drift forward" \
+                "wrong-way" "actor account" "drift forward" "seed apply" "actor account" "drift forward" \
+                "setting http://hub.example.org/account/callback" "seed apply" "actor account" "drift forward" \
+                "setting $hub" "seed apply" "drift forward"; do
+      i=$((i + 1)); tag=${step%%:*}; "$0" $step > "$out/19-$(printf %02d $i)-${tag// /-}.json"
     done
     for set in slow-password slow-after-totp slow-on-page slow-stale slow-other-stale; do
       "$0" actor "$set" > "$out/20-$set.json" &
@@ -191,6 +255,14 @@ case "${1:-}" in
     "$0" actor redirected > "$out/29-redirected.json"
     "$0" parked deactivate-mid "$0" seed deactivate:p1g-deact,p1g-deact-b > "$out/30-deactivated-mid-ceremony.json"
     "$0" seed logins:p1g-deact,p1g-deact-b > "$out/30b-deactivated-logins.json"
+    # The guess limit. Whether a password was looked at is read from Authentik's own events.
+    "$0" actor limit > "$out/30c-limit.json"
+    "$0" seed failed-logins > "$out/30d-limit-failed-logins.json"
+    i=0
+    for step in "actor limit-window-fill" "seed age-slots:600:10" "actor limit-window-closed" "seed age-slots:901:3" \
+                "actor limit-window-three" "seed age-slots:901:10" "actor limit-window-open" "seed failed-logins"; do
+      i=$((i + 1)); "$0" $step > "$out/30e-$(printf %02d $i)-${step//[ :]/-}.json"
+    done
     wait
     # User switching: point the brand at the Alkion flow (a misconfiguration the drift
     # check must flag), run the switch, restore and check again.
@@ -210,7 +282,7 @@ case "${1:-}" in
     n=40
     for fault in inject:animus-lan-entry-gate inject:animus-lan-login-gate inject:animus-lan-denied-notice \
                  inject:animus-lan-application inject:animus-lan-pkce negate:animus-lan-login-gate \
-                 negate:animus-lan-entry-gate; do
+                 negate:animus-lan-entry-gate inject:animus-lan-code-page negate:animus-lan-code-page; do
       tag=${fault//:/-}
       "$0" seed "$fault" > "$out/$n-seed-$tag.json"
       "$0" actor "fault-${fault%%:*}-${fault#*:animus-lan-}" > "$out/$((n + 1))-actor-$tag.json"
@@ -219,7 +291,7 @@ case "${1:-}" in
       n=$((n + 4))
     done
     # Recorded residual cases (spec decision 6): each must be flagged by the drift check.
-    n=70
+    n=80
     for residual in entry-disabled login-disabled login-deleted login-reeval-off login-any-extra \
                     application-disabled application-deleted application-any; do
       "$0" seed "residual:$residual" > "$out/$n-seed-residual-$residual.json"
@@ -229,28 +301,36 @@ case "${1:-}" in
       "$0" drift forward > "$out/$((n + 4))-drift-restored-$residual.json"
       n=$((n + 5))
     done
-    "$0" actor restored > "$out/110-actor-restored.json"
-    "$0" seed sessions > "$out/111-sessions.json"
+    "$0" actor restored > "$out/120-actor-restored.json"
+    "$0" seed sessions > "$out/121-sessions.json"
     # Rollback chain (B5), with a ceremony open across each apply.
-    "$0" parked across-rollback "$0" apply rollback > "$out/120-across-rollback.json"
-    "$0" apply rollback > "$out/121-apply-rollback-again.json"
-    "$0" drift rollback > "$out/122-drift-rollback.json"
-    # Exactly the deployed state: against the c693d82 file the only expected difference
+    "$0" parked across-rollback "$0" apply rollback > "$out/130-across-rollback.json"
+    "$0" apply rollback > "$out/131-apply-rollback-again.json"
+    "$0" drift rollback > "$out/132-drift-rollback.json"
+    # Exactly the deployed state: against the deployed file the only expected difference
     # is the file hash (the instance last applied the rollback file).
-    "$0" drift base > "$out/122b-drift-rollback-against-base.json"
-    "$0" seed inventory > "$out/123-inventory-rollback.json"
-    "$0" actor rollback > "$out/124-actor-rollback.json"
-    "$0" parked across-apply "$0" apply forward > "$out/125-across-apply.json"
-    "$0" apply forward > "$out/126-apply-forward-again.json"
-    "$0" drift forward > "$out/127-drift-reforward.json"
-    "$0" actor reforward > "$out/128-actor-reforward.json"
-    "$0" seed inventory > "$out/129-inventory-reforward.json"
+    "$0" drift base > "$out/132b-drift-rollback-against-base.json"
+    "$0" seed inventory > "$out/133-inventory-rollback.json"
+    "$0" actor rollback > "$out/134-actor-rollback.json"
+    # All the way back: no setting, the old image; then forward again with both.
+    "$0" setting none > "$out/134b-setting-none.json"
+    "$0" image old > "$out/134c-image-old.json"
+    "$0" drift rollback > "$out/134d-drift-rollback-old-image.json"
+    "$0" actor rollback > "$out/134e-actor-rollback-old-image.json"
+    "$0" image new > "$out/134f-image-new.json"
+    "$0" setting "$hub" > "$out/134g-setting.json"
+    "$0" parked across-apply "$0" apply forward > "$out/135-across-apply.json"
+    "$0" apply forward > "$out/136-apply-forward-again.json"
+    "$0" drift forward > "$out/137-drift-reforward.json"
+    "$0" actor reforward account > "$out/138-actor-reforward.json"
+    "$0" seed inventory > "$out/139-inventory-reforward.json"
     echo '{"campaign": "done"}' ;;
   down)
     n=$(name)
     docker rm -f -v "$n-server" "$n-worker" "$n-pg" >/dev/null 2>&1 || true
     docker network rm "$n" >/dev/null 2>&1 || true
-    rm -f "$STATE/nonce" "$STATE/pg-password" "$STATE/secret-key" "$STATE/auth.env" "$STATE/pg.env" "$STATE/users.json" "$STATE/forged-login" "$STATE/forged-full"
+    rm -f "$STATE/nonce" "$STATE/pg-password" "$STATE/secret-key" "$STATE/auth.env" "$STATE/pg.env" "$STATE/users.json" "$STATE/forged-login" "$STATE/forged-full" \
+      "$STATE/image" "$STATE/setting"
     echo '{"down": true}' ;;
-  *) echo "usage: T4_STATE=dir $0 up|install|apply|seed|drift|actor|parked|campaign|down" >&2; exit 2 ;;
+  *) echo "usage: T4_STATE=dir $0 up|image|setting|wrong-way|install|apply|seed|drift|actor|parked|campaign|down" >&2; exit 2 ;;
 esac

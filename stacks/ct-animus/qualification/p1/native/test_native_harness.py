@@ -75,7 +75,7 @@ class IsolationTests(unittest.TestCase):
         self.assertTrue(all(m.endswith(":ro") for m in mounts))
         self.assertIn('stat -c %a "$STATE")" == 700', self.script)
         self.assertIn("umask 077", self.script)
-        self.assertIn('== "$AUTH_IMAGE_ID"', self.script)
+        self.assertIn("""== "$(docker inspect --format '{{.Image}}' "$(name)-server")" ]]""", self.script)
 
     def test_instance_lifecycle_is_the_redesign_harness(self):
         self.assertIn('REDESIGN=$(cd "$HERE/../redesign" && pwd)/run.sh', self.script)
@@ -161,10 +161,10 @@ class IsolationTests(unittest.TestCase):
         self.assertLess(native_fn.index("trap"), native_fn.index("docker run"))
         self.assertIn("trap 'for pid in", campaign)
 
-    def test_redesign_files_are_the_pinned_2026_11_24_ones(self):
+    def test_redesign_files_are_those_of_the_newest_campaign_in_the_readme(self):
         readme = (P1 / "README.md").read_text()
         for name in ("actor.py", "seed.py", "run.sh"):
-            pinned = re.search(r"`qualification/p1/redesign/" + re.escape(name) + r"` \| `([0-9a-f]{64})`", readme).group(1)
+            pinned = re.findall(r"`qualification/p1/redesign/" + re.escape(name) + r"` \| `([0-9a-f]{64})`", readme)[-1]
             self.assertEqual(hashlib.sha256((P1 / "redesign" / name).read_bytes()).hexdigest(), pinned, name)
 
     def test_mimic_talks_only_to_the_fixture_and_prints_one_line(self):

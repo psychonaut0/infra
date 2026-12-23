@@ -361,6 +361,9 @@ issuance (`check_blueprint_v1_file`); the drift check reports the context.
 
 ### Rollback chain
 
+The current rollback file is [the one of 2026-12-23](#public-access-2026-12-23). What
+follows describes the step before it.
+
 `alkion-lan-20261123-rollback.yaml` = `c693d82` + guarded `state: absent` removal of the
 two gate bindings and the notice binding + engine mode reset to `any`; valid only from
 the redesigned state. The 2026-11-18 rollback is marked superseded: after the redesign
@@ -377,11 +380,13 @@ any edit to `blueprints/alkion-lan.yaml` by itself, so an edited, applied file w
 match itself. The check therefore also requires the file's sha512 to be one of the
 reviewed values passed with `--expect-sha512` (repeatable; at least one is mandatory,
 otherwise exit 2; an unpinned file is a FAIL even when everything else matches). The
-reviewed values at this branch:
+reviewed values at this branch (the first line and the rollback of 2026-12-23 are the two
+to pin; the last line is kept for the history):
 
 | File | sha512 |
 | --- | --- |
-| `blueprints/alkion-lan.yaml` (forward) | `e5c5d91f11a466324917aaad87abc1560be20a9e6ec9209a8478332545f84fe9e56e721177514c49698fd8fbf3b357fb51f5102e00158de2b2e8079f2557f2e9` |
+| `blueprints/alkion-lan.yaml` (forward) | `f51d5d05690680d6a2c03ea5dda0f1a8cefad901eb1751ac502c840cdb4a815a139aa816b31334162d36ea6c8715f5d0f188b14be8f20cecdc6979298891b17c` |
+| `rollback/alkion-lan-20261223-rollback.yaml` | `24b8671628fdbcfc1462c4af31482653cc8a3a863c602b8e7d9648d6ebf3c20c1b60921a44003546b376555b220766b57944568d127632daaee70b6970490b20` |
 | `rollback/alkion-lan-20261123-rollback.yaml` | `d36b69bbda4c103b934f77859d4a52b7cb682a913503b7da5cd1a0a5fbeea6bf668c6da12976cf06e05579bb23d79023e842e1cdbe9a6cd58dab1baa84ff7ff2` |
 
 The T5 daily timer (root, from the stack directory on CT117, installed only with the
@@ -389,9 +394,11 @@ owner's GO) runs exactly this, and logs its PASS/FAIL line to the journal:
 
 ```sh
 ops/check-alkion-lan-drift --db-container "$(docker compose ps -q auth-postgres)" \
+  --setting-from "$(docker compose ps -q auth-server)" \
+  --setting-from "$(docker compose ps -q auth-worker)" \
   --blueprint blueprints/alkion-lan.yaml \
-  --expect-sha512 e5c5d91f11a466324917aaad87abc1560be20a9e6ec9209a8478332545f84fe9e56e721177514c49698fd8fbf3b357fb51f5102e00158de2b2e8079f2557f2e9 \
-  --expect-sha512 d36b69bbda4c103b934f77859d4a52b7cb682a913503b7da5cd1a0a5fbeea6bf668c6da12976cf06e05579bb23d79023e842e1cdbe9a6cd58dab1baa84ff7ff2
+  --expect-sha512 f51d5d05690680d6a2c03ea5dda0f1a8cefad901eb1751ac502c840cdb4a815a139aa816b31334162d36ea6c8715f5d0f188b14be8f20cecdc6979298891b17c \
+  --expect-sha512 24b8671628fdbcfc1462c4af31482653cc8a3a863c602b8e7d9648d6ebf3c20c1b60921a44003546b376555b220766b57944568d127632daaee70b6970490b20
 ```
 
 Both pins stay in the unit so the check keeps passing after a reviewed rollback (the
@@ -407,7 +414,9 @@ authorize view's order of policy check, `max_age`/`prompt=login` handling and
 fulfilment (`authorize.py:525-606`); `FlowPlan.requires_flow_executor`;
 `ReevaluateMarker` and plan re-evaluation; `PolicyEngine.empty_result` and binding
 evaluation; `SESSION_KEY_GET` and the stored `next`; `django_postgres_cache.add`;
-the blueprint watcher and discovery.
+the blueprint watcher and discovery. Since 2026-12-23 also: how Authentik reads the client
+address (`ClientIPMiddleware`, trusted proxies), and the executor planning a session and
+handling its form in one request.
 
 ### Isolated campaign at the final tree (2026-11-24)
 
@@ -616,7 +625,8 @@ Animus spec and plan `docs/specs|plans/2026-11-29-alkion-native-signin.md`, task
 `native/` adds a standalone entry point to the isolated harness above. It does not change the blueprint, the
 rollback, the drift check, the edge or anything under `redesign/`. The 2026-11-24 table
 above stays the historical record and is not re-pinned; `native/test_native_harness.py`
-checks that the `redesign/` files still have those hashes.
+checks that the `redesign/` files have the hashes of the newest table, now the one under
+[Public access](#public-access-2026-12-23).
 
 - `native/run.sh up|install|apply|seed|drift|down` calls `redesign/run.sh` unchanged;
   `down` also deletes the native accounts file.
@@ -809,3 +819,56 @@ The other T1 captures now differ only outside the Alkion fixtures' slice:
 - The negative cases add a harness authorize GET.
 
 The Alkion fixtures keep only `authorize` and `executor` exchanges.
+
+## Public access (2026-12-23)
+
+Subject: the changes for sign-in from the internet (Animus spec and plan
+`docs/specs|plans/2026-12-23-public-access.md`, 3.7): Authentik 2026.8.7 with the same
+backport, ten tries per connection, no empty code page, the website's return address from
+a setting, the drift check for it, and `../../rollback/alkion-lan-20261223-rollback.yaml`.
+The tables of the older campaigns above stay as they were recorded.
+
+- **Guess limit** (first lines of `animus-lan-entry-gate`). A sent form takes one of ten
+  slots of its connection (an IPv4 address, an IPv6 /64, a mapped IPv4 address as IPv4)
+  with `cache.add`, the same insert on a primary key as the single-use rule, so any number
+  of forms at the same moment get ten slots. It comes before every other check of the rule,
+  because Authentik plans a new session and handles its form in one request. Each slot is
+  free again 900 s after its own use. No slot, no usable address
+  (`255.255.255.255`, Authentik's stand-in) or any error: the page is removed, and neither
+  the name nor the password is looked at. Opening the page takes no slot.
+- **A proxy without the header.** When a trusted proxy sends no, an empty or a broken
+  `X-Forwarded-For`, Authentik takes the proxy itself as the client. All such requests
+  then share the ten tries of that one address. The ingress must always send the header.
+- **Code page** (`animus-lan-code-page`). Shown only when this sign-in has identified a
+  stored account, so a refused form ends in the notice in the same answer. It grants
+  nothing: the login gate wants the account's own TOTP device in every case. Its binding
+  has `failure_result: true`, so an error shows the page.
+- **Return address.** See [the operations guide](../../ops/README.md#return-address).
+- **Way back.** `alkion-lan-20261223-rollback.yaml` = the file deployed before (`153c1be`)
+  + engine mode `any` of the code-page binding + guarded removal of its rule. It is valid
+  only from this state and works on both images. To go further back, apply it first and
+  then `alkion-lan-20261123-rollback.yaml`: that older file alone would leave the code page
+  hidden and refuse every login.
+- **Images.** `redesign/run.sh` checks an image by its user and the three files the backport
+  installs. The recipe and both checksums are in the Animus repository,
+  `infra/authentik/image/`.
+
+```sh
+T4_STATE=<new private 0700 dir> OLD_AUTH_IMAGE=<old image> qualification/p1/redesign/run.sh campaign
+T4_STATE=<other private 0700 dir> NATIVE_PROBE=<binary> qualification/p1/native/run.sh campaign
+```
+
+`T4_PREFIX` and `T4_SUBNET` give the containers and the network of each run a name and a
+subnet of their own, so both can run side by side.
+
+| File | sha256 |
+| --- | --- |
+| `blueprints/alkion-lan.yaml` | `6a7d4aa45414b99c6ade53b445c88a32b911bdc5801a3575a1509396639378d2` |
+| `rollback/alkion-lan-20261223-rollback.yaml` | `24457cdb66d7e9cc02b09fbdc1ea6f82d835881928ab783cb4a660e5b0220095` |
+| `ops/check-alkion-lan-drift` | `ea4c2d6b41fea9ae69b6c5fdc31b00a53cdf1da00f978b50ea9e75540b792f9d` |
+| `qualification/p1/redesign/actor.py` | `fabb30dd8e21fe1c2dbb825f4fa4727ef917a3bde3525931d1e7261448f43707` |
+| `qualification/p1/redesign/seed.py` | `b0533c55410a9639a9b8b34d47445c1c14504b1aecff7495c663281d5c69e1ea` |
+| `qualification/p1/redesign/run.sh` | `782b116457130c2b9f564dd7d305d6ae48a91f1f5f3c96a9b2e256bb45c597e0` |
+| `qualification/p1/native/native.py` | `96dd7bcb8dfd28755a19d22e92c6d30cc77a05fe9b089ee37d38a15b0ffb31a3` |
+| `qualification/p1/native/seed_native.py` | `ca419077c70d0e9fa74c2cf91342b09e29836e02c758f66fd329a460d5f0be7d` |
+| `qualification/p1/native/run.sh` | `ff240b40ff4d524b9ebd1978f11f3673c0b0ba283d994a70b12ec46241eb779e` |

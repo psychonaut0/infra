@@ -50,7 +50,8 @@ EXECUTOR = "/api/v3/flows/executor/"
 EXPECTED_SLUG = "animus-lan-normal"
 USERS_FILE = Path("/state/native-users.json")
 USERS = json.loads(USERS_FILE.read_text()) if USERS_FILE.exists() else {}
-NOTICE = "Sign-in couldn't be completed. Go back to Alkion and tap Connect again."
+NOTICE = ("Sign-in couldn't be completed. Go back to Alkion and tap Connect again. "
+          "After several tries, wait 15 minutes first.")
 
 WINDOW_SECONDS = 300.0
 MIN_LEFT_SECONDS = 5.0
@@ -300,6 +301,9 @@ class Client:
     def __init__(self):
         self.trace = []
         self.capture = []
+        # What the ingress adds, not the client: a connection of its own per ceremony, so the
+        # sets of one run don't use up each other's tries. Never in the trace or the capture.
+        self.address = "2001:db8:%x:%x::1" % (secrets.randbelow(0x8000), secrets.randbelow(0x10000))
         self.since_action = 0
         self.cookie_headers_sent = []
 
@@ -332,7 +336,7 @@ class Client:
         self.trace.append({"kind": kind, "method": method, "path": path_template(urlsplit(url).path),
                            "query_keys": query_keys, "header_names": names,
                            "body_keys": sorted(body) if body is not None else []})
-        wire = dict(headers, Host=HOST, Connection="close")
+        wire = dict(headers, Host=HOST, Connection="close", **{"X-Forwarded-For": self.address})
         conn = http.client.HTTPConnection("auth-server", 9000, timeout=REQUEST_TIMEOUT)
         try:
             try:
@@ -891,8 +895,11 @@ SETS = {
                                      [RIGHT_CREDENTIALS, ("code", "right", {"pause_before": OVER})]),
     "no-device": lambda: run_set("no-device", "nat-nodevice", [RIGHT_CREDENTIALS], harness=AFTER),
     "inactive": lambda: run_set("inactive", "nat-inactive", [RIGHT_CREDENTIALS], harness=AFTER),
-    "rollback-first-prompt": lambda: run_set("rollback-first-prompt", "nat-rollback", [RIGHT_CREDENTIALS, RIGHT_CODE]),
+    "rollback": lambda: run_set("rollback", "nat-rollback", [RIGHT_CREDENTIALS, RIGHT_CODE]),
     "reforward": lambda: run_set("reforward", "nat-reforward", [RIGHT_CREDENTIALS, RIGHT_CODE]),
+    # The guess limit: ten wrong passwords, then the right one is refused with the notice.
+    "eleventh-try": lambda: run_set("eleventh-try", "nat-limit", [("credentials", "wrong")] * 10 + [RIGHT_CREDENTIALS],
+                                    harness=AFTER),
     # T4: the rest of N4.
     "unknown-user": lambda: run_set("unknown-user", "nat-unknown", [("credentials", "unknown")], harness=AFTER),
     "superuser": lambda: run_set("superuser", "nat-admin", [RIGHT_CREDENTIALS, RIGHT_CODE], harness=AFTER),

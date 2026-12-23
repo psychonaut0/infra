@@ -26,6 +26,7 @@ ORIGIN = "http://" + HOST
 EXECUTOR = "/api/v3/flows/executor/"
 NATIVE = "dev.animusstudio.alkion.dev:/oauth2redirect"
 LOOPBACK = "http://127.0.0.1:43819/callback"
+ACCOUNT = "https://hub.example.org/account/callback"
 STATE = Path("/state/users.json")
 USERS = json.loads(STATE.read_text()) if STATE.exists() else {}
 INTERACTIVE = {"ak-stage-prompt", "ak-stage-identification", "ak-stage-password",
@@ -33,7 +34,9 @@ INTERACTIVE = {"ak-stage-prompt", "ak-stage-identification", "ak-stage-password"
 # Another actor process may have used any step up to now+1 for the same user, and a
 # TOTP step is single-use: start every user's counter there.
 USED_STEPS = {name: int(time.time()) // 30 + 1 for name in USERS}
-NOTICE = "Sign-in couldn't be completed. Go back to Alkion and tap Connect again."
+NOTICES = {"Sign-in couldn't be completed. Go back to Alkion and tap Connect again.": "before-public-access",
+           "Sign-in couldn't be completed. Go back to Alkion and tap Connect again. "
+           "After several tries, wait 15 minutes first.": "current"}
 GO = Path("/signal/go")
 
 
@@ -58,14 +61,27 @@ def totp(name, wrong=False):
     return str((code + 1) % 1000000 if wrong else code).zfill(6)
 
 
-class Browser:
-    """One cookie jar = one browser profile (Custom Tab)."""
+def own_network():
+    """A made-up client address in a /64 nobody else has."""
+    return "2001:db8:%x:%x::1" % (secrets.randbelow(0x8000), secrets.randbelow(0x10000))
 
-    def __init__(self):
+
+class Browser:
+    """One cookie jar = one browser profile (Custom Tab), at one client address.
+
+    The address is sent as X-Forwarded-For, which Authentik accepts from the harness network
+    like it does from the ingress. By default each profile has a /64 of its own, so only the
+    scenarios about the guess limit share its slots. `address=False` sends no header."""
+
+    def __init__(self, address=None):
         self.jar = http.cookiejar.CookieJar()
+        self.fixed = address
+        self.address = own_network() if address is None else address
 
     def clear(self):
         self.jar.clear()
+        if self.fixed is None:
+            self.address = own_network()
 
     def snapshot(self):
         return list(self.jar)
@@ -82,6 +98,8 @@ class Browser:
         headers = dict(canonical.header_items())
         headers.update({"Host": HOST, "Accept": "application/json", "Accept-Encoding": "identity",
                         "Origin": ORIGIN, "Referer": ORIGIN + "/", "Connection": "close"})
+        if self.address is not False:
+            headers["X-Forwarded-For"] = self.address
         if encoded is not None:
             headers["Content-Type"] = "application/x-www-form-urlencoded" if form else "application/json"
         csrf = next((c.value for c in self.jar if c.name == "authentik_csrf"), None)
@@ -195,7 +213,7 @@ class Run:
         return None
 
     def location(self, target):
-        if target.startswith("dev.animusstudio.alkion.dev:") or target.startswith(LOOPBACK):
+        if target.startswith(("dev.animusstudio.alkion.dev:", LOOPBACK, ACCOUNT)):
             query = parse_qs(urlsplit(target).query)
             self.callback = {"code": query.get("code", [None])[0], "error": query.get("error", [None])[0],
                              "state": query.get("state", [None])[0]}
@@ -245,7 +263,7 @@ class Run:
 
     def classify_authorize(self, status, location, ctype, raw):
         if status in (301, 302, 303) and location:
-            if location.startswith(NATIVE) or location.startswith(LOOPBACK):
+            if location.startswith((NATIVE, LOOPBACK, ACCOUNT)):
                 return "code" if parse_qs(urlsplit(location).query).get("code") else "oauth_error"
             return "redirect:" + urlsplit(location).path
         return (classify_html(raw) + f":{status}") if ctype == "text/html" else f"authorize_status:{status}"
@@ -290,7 +308,7 @@ class Run:
                 return self.location(data.get("to", ""))
             if component in ("ak-stage-access-denied", "ak-stage-flow-error"):
                 self.outcome = component.removeprefix("ak-stage-")
-                self.deny_message = data.get("error_message") == NOTICE
+                self.deny_message = NOTICES.get(data.get("error_message"), "other")
                 return None
             if component not in INTERACTIVE:
                 self.outcome = "unexpected:" + str(component)
@@ -440,7 +458,7 @@ def wait_for_stale(seconds=305):
 
 
 def scenario_deployed():
-    """Deployed blueprint (c693d82) before the forward apply: reference page counts."""
+    """Deployed blueprint before the forward apply: reference page counts."""
     b = Browser()
     out = {"deployed_no_session_first": strip(ok_connect(b, ["t4-owner"]))}
     b.clear()
@@ -609,6 +627,133 @@ def scenario_slow_other_stale():
     out = {"other_login": strip(ok_connect(b, ["t4-slow-c-other"]))}
     wait_for_stale()
     out["owner_prompt_login_over_stale_other"] = strip(ok_connect(b, ["t4-slow-c"]))
+    return out
+
+
+def account_connects():
+    """The website's return address, near misses of it, and the app's own address."""
+    out = {}
+    b = Browser()
+    for label, redirect in {
+        "account": ACCOUNT, "account_trailing_slash": ACCOUNT + "/", "account_query": ACCOUNT + "?x=1",
+        "account_other_port": "https://hub.example.org:8443/account/callback",
+        "account_other_host": "https://other.example.org/account/callback",
+        "account_plain_http": "http://hub.example.org/account/callback", "app": NATIVE,
+    }.items():
+        b.clear()
+        out[label] = strip(ok_connect(b, ["pa-account"], redirect=redirect, max_pages=4, max_ceremonies=1))
+    return out
+
+
+PASSWORD_PAGE = EXECUTOR + "animus-lan-normal/?query="
+
+
+def try_password(browser, user, right=False, name=None):
+    """One sent username+password form, also as the very first request of a session."""
+    status, location, _, data, _ = browser.request("POST", PASSWORD_PAGE, {
+        "component": "ak-stage-identification", "uid_field": name or user,
+        "password": USERS[user]["password"] if right else secrets.token_urlsafe(12)})
+    if status == 302 and (location or "").startswith(EXECUTOR):  # accepted: the next page
+        status, _, _, data, _ = browser.request("GET", location)
+    component = data.get("component") if isinstance(data, dict) else None
+    if component == "ak-stage-identification":
+        return "wrong_password" if data.get("response_errors") else "page_again"
+    if component == "ak-stage-access-denied":
+        return "refused:" + NOTICES.get(data.get("error_message"), "other")
+    if component == "ak-stage-authenticator-validate":
+        return "code_page"
+    return f"other:{status}:{component}"
+
+
+def count(values):
+    return {value: values.count(value) for value in sorted(set(values))}
+
+
+def at_once(browsers, user, right=False):
+    """One try per given browser, all sent at the same moment."""
+    barrier = threading.Barrier(len(browsers))
+    results = [None] * len(browsers)
+
+    def one(index):
+        barrier.wait()
+        results[index] = try_password(browsers[index], user, right)
+    threads = [threading.Thread(target=one, args=(i,)) for i in range(len(browsers))]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    return count(results)
+
+
+def scenario_limit():
+    """Ten sent forms per connection in 15 minutes. `seed failed-logins` then says how many
+    passwords Authentik really looked at, per made-up user."""
+    out = {}
+    b = Browser()
+    b.request("GET", PASSWORD_PAGE)
+    out["30_at_once_one_session"] = at_once([b] * 30, "pa-limit-session")
+    shared = own_network()
+    out["30_at_once_new_sessions"] = at_once([Browser(shared) for _ in range(30)], "pa-limit-new")
+    shared = own_network()
+    out["30_at_once_new_sessions_right_password"] = at_once([Browser(shared) for _ in range(30)], "pa-limit-right", right=True)
+    # Ten wrong ones, then the right password: in the same session, in a whole new Connect
+    # from the same connection, and from another connection.
+    b = Browser(own_network())
+    b.request("GET", PASSWORD_PAGE)
+    out["ten_wrong"] = count([try_password(b, "pa-limit-eleventh") for _ in range(10)])
+    out["eleventh_right"] = try_password(b, "pa-limit-eleventh", right=True)
+    out["eleventh_right_whole_connect"] = denied(b, ["pa-limit-eleventh"], max_ceremonies=1)
+    out["other_connection_meanwhile"] = strip(ok_connect(Browser(), ["pa-limit-eleventh"]))
+    b = Browser(own_network())
+    out["ten_unknown_names"] = count([try_password(b, "pa-limit-names", name="nobody-%d" % i) for i in range(10)])
+    out["then_right"] = try_password(b, "pa-limit-names", right=True)
+    # One IPv6 /64 is one connection; the next /64 is another one.
+    out["ten_from_one_64"] = count([try_password(Browser("2001:db8:ffff:a::%x" % (i + 1)), "pa-limit-network") for i in range(10)])
+    out["same_64_right"] = try_password(Browser("2001:db8:ffff:a:ffff:ffff:ffff:ffff"), "pa-limit-network", right=True)
+    out["next_64_right"] = try_password(Browser("2001:db8:ffff:b::1"), "pa-limit-network", right=True)
+    out["ten_from_one_ipv4"] = count([try_password(Browser("192.0.2.10"), "pa-limit-ipv4") for _ in range(10)])
+    out["same_ipv4_mapped_right"] = try_password(Browser("::ffff:192.0.2.10"), "pa-limit-ipv4", right=True)
+    out["next_ipv4_right"] = try_password(Browser("192.0.2.11"), "pa-limit-ipv4", right=True)
+    b = Browser(own_network())
+    out["page_opened_30_times"] = count([b.request("GET", PASSWORD_PAGE)[0] for _ in range(30)])
+    out["then_connect"] = strip(ok_connect(b, ["pa-limit-open"]))
+    # Authentik's stand-in for "no usable address": refused, whatever the password.
+    for label, address in {"placeholder": "255.255.255.255", "placeholder_mapped": "::ffff:255.255.255.255"}.items():
+        out["address_" + label] = [try_password(Browser(address), "pa-limit-address"),
+                                   try_password(Browser(address), "pa-limit-address", right=True)]
+    # A proxy that sends no header, an empty or a broken one: Authentik then takes the proxy
+    # itself (here this container) as the client, so these share the ten tries of one address.
+    out["address_missing_empty_broken"] = count([try_password(Browser(address), "pa-limit-peer")
+                                                 for address in (False, "", "nobody") * 5])
+    return out
+
+
+WINDOW = "2001:db8:ffff:c::1"  # seed.py ages the slots of this /64
+
+
+def scenario_limit_window_fill():
+    return {"ten_wrong": count([try_password(Browser(WINDOW), "pa-limit-window") for _ in range(10)]),
+            "eleventh_right": try_password(Browser(WINDOW), "pa-limit-window", right=True)}
+
+
+def scenario_limit_window_closed():
+    return {"right": try_password(Browser(WINDOW), "pa-limit-window", right=True)}
+
+
+def scenario_limit_window_three():
+    return {"five_wrong": count([try_password(Browser(WINDOW), "pa-limit-window") for _ in range(5)])}
+
+
+def scenario_limit_window_open():
+    return {"connect": strip(ok_connect(Browser(WINDOW), ["pa-limit-window"]))}
+
+
+def code_page_fault():
+    """The rule that skips the empty code page fails or is inverted: nobody gets in who
+    would not have, and a form the entry gate refused still ends without a session."""
+    out = fault(["p1r-inj-a"], ["p1r-inj-nogroup"])
+    b = Browser("255.255.255.255")
+    out["refused_form"] = denied(b, ["p1r-inj-b"], max_ceremonies=1)
     return out
 
 
@@ -788,6 +933,10 @@ SCENARIOS = {
     "fault-inject-pkce": lambda: fault(["p1r-inj-b"]),
     "fault-negate-login-gate": lambda: fault(["p1r-inj-c"], ["p1r-inj-nogroup"]),
     "fault-negate-entry-gate": lambda: fault(["p1r-inj-a"]),
+    "fault-inject-code-page": code_page_fault, "fault-negate-code-page": code_page_fault,
+    "account": account_connects, "limit": scenario_limit, "limit-window-fill": scenario_limit_window_fill,
+    "limit-window-closed": scenario_limit_window_closed, "limit-window-three": scenario_limit_window_three,
+    "limit-window-open": scenario_limit_window_open,
     "restored": scenario_restored, "rollback": scenario_rollback, "reforward": scenario_reforward,
     "single-use": scenario_single_use, "refresh": scenario_refresh,
     "across-rollback": scenario_across_rollback, "across-apply": scenario_across_apply,

@@ -18,10 +18,11 @@ class HarnessTests(unittest.TestCase):
         for forbidden in (' -p ', '--publish', 'docker.sock', '--network host', '--privileged', 'docker pull'):
             self.assertNotIn(forbidden, script)
         runs = re.findall(r'docker run [^\n]*', script)
-        self.assertEqual(len(runs), 4)
+        self.assertEqual(len(runs), 5)  # the file check of an image, Postgres, worker, server, actor
         common = re.search(r'common=\((.*?)\)', script, re.S).group(1)
         self.assertIn('--network "$n"', common)
-        for line in runs:
+        self.assertIn('docker run --rm --network none --user 1000:1000 --log-driver none --entrypoint sha256sum', runs[0])
+        for line in runs[1:]:
             self.assertTrue('--network "$n"' in line or '--network "$(name)"' in line or '"${common[@]}"' in line, line)
         # Only the private state directory is mounted writable.
         writable = [m for m in re.findall(r'-v "([^"]+:[^"]+)"', script) if not m.endswith(':ro')]
@@ -45,6 +46,36 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(source.count('HTTPConnection('), 1)
         printed = re.findall(r'print\((.*)\)', source)
         self.assertEqual(printed, ['"T4ACTOR " + json.dumps(results, sort_keys=True)'])
+
+    def test_images_are_checked_by_their_files_before_use(self):
+        script = (ROOT / 'run.sh').read_text()
+        self.assertEqual(script.count('"$files" == "$expected"'), 1)
+        self.assertIn('check_image "${2:-new}"\n', script.split('  up)')[1].split('docker network create')[0])
+        self.assertIn('check_image "$2"; echo "$2" > "$STATE/image"; restart_auth ;;', script)
+        for line in re.findall(r'^(?:OLD_)?AUTH_FILES=(.*)$', script, re.M):
+            self.assertRegex(line, r'^([0-9a-f]{64},){2}[0-9a-f]{64}$')
+
+    def test_each_browser_profile_has_a_connection_of_its_own(self):
+        import ipaddress
+        browser = actor.Browser()
+        seen = {browser.address}
+        for _ in range(20):
+            browser.clear()
+            seen.add(browser.address)
+        self.assertGreater(len(seen), 15)
+        for address in seen:
+            self.assertIn(ipaddress.ip_address(address), ipaddress.ip_network('2001:db8::/33'))  # below the fixed ones
+        fixed = actor.Browser(actor.WINDOW)
+        fixed.clear()
+        self.assertEqual(fixed.address, actor.WINDOW)
+        slots = re.search(r'WINDOW_SLOTS = "animus-lan/password-try/(.*?/64)/"', (ROOT / 'seed.py').read_text()).group(1)
+        self.assertEqual(str(ipaddress.ip_network(actor.WINDOW + '/64', strict=False)), slots)
+
+    def test_notice_texts_are_those_of_the_blueprint_and_the_deployed_file(self):
+        stack = ROOT.parents[2]
+        for text, version in actor.NOTICES.items():
+            name = 'blueprints/alkion-lan.yaml' if version == 'current' else 'rollback/alkion-lan-20261223-rollback.yaml'
+            self.assertEqual((stack / name).read_text().count(text + '\n'), 1, version)
 
     def test_totp_matches_rfc_6238(self):
         key = b'12345678901234567890'

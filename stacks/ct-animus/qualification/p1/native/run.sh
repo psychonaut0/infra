@@ -25,8 +25,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 REDESIGN=$(cd "$HERE/../redesign" && pwd)/run.sh
 STACK=$(cd "$HERE/../../.." && pwd)
 REPO=$(git -C "$STACK" rev-parse --show-toplevel)
-AUTH_IMAGE=${AUTH_IMAGE:-local/animus-auth:2026.8.5-class-isolation-307b0103af3d}
-AUTH_IMAGE_ID=${AUTH_IMAGE_ID:-sha256:a662172cf4530a83982dfdea9ce5e41aebb66b9d7ade9e90cf22394e0724c38a}
+export AUTH_IMAGE=${AUTH_IMAGE:-local/animus-auth:2026.8.7-class-isolation-80cd4c66c08a}
 STATE=${T4_STATE:?private state directory required}
 [[ -d "$STATE" && ! -L "$STATE" && "$(stat -c %a "$STATE")" == 700 ]] || { echo "T4_STATE must be a private 0700 directory" >&2; exit 2; }
 OUT=${NATIVE_OUT:-$STATE/native-results}
@@ -36,7 +35,8 @@ PROBE_SHA256=${NATIVE_PROBE_SHA256:-f96e008681d6e3fd5b30874bb9145ea806a57458eea4
 name() { cat "$STATE/nonce"; }
 
 check_image() {
-  [[ "$(docker image inspect --format '{{.Id}}' "$AUTH_IMAGE")" == "$AUTH_IMAGE_ID" ]] \
+  # ../redesign/run.sh checked the files of the image when it started the server from it.
+  [[ "$(docker image inspect --format '{{.Id}}' "$AUTH_IMAGE")" == "$(docker inspect --format '{{.Image}}' "$(name)-server")" ]] \
     || { echo "auth image identity mismatch" >&2; exit 2; }
 }
 
@@ -129,7 +129,7 @@ case "${1:-}" in
     steps="$OUT/steps"; install -d -m 0700 "$OUT" "$steps"
     "$0" up > "$steps/00-up.json"
     i=0
-    # The deployed CT117 path, as in the redesign campaign: c693d82 discovered and given
+    # The deployed CT117 path, as in the redesign campaign: the deployed file discovered and given
     # the owner-commissioning context, then the forward file installed and applied.
     for step in "install base" "seed instance" "apply forward" "drift forward" "seed-native users"; do
       i=$((i + 1)); "$0" $step > "$steps/$(printf %02d $i)-${step// /-}.json"
@@ -144,7 +144,7 @@ case "${1:-}" in
     done
     "$0" native happy wrong-password wrong-code notice-outside-group no-device inactive unknown-user superuser \
       query-dropped-code-post query-dropped-code-post-restored query-dropped-from-code-post \
-      second-authorize-mutated-state second-authorize-mutated-challenge replays > "$steps/11-native-forward.json"
+      second-authorize-mutated-state second-authorize-mutated-challenge replays eleventh-try > "$steps/11-native-forward.json"
     "$0" native first-authorize-prompt-none first-authorize-no-prompt first-authorize-response-type-token \
       first-authorize-scope-without-openid first-authorize-plain-pkce first-authorize-response-mode-fragment \
       first-authorize-unregistered-redirect > "$steps/12-native-first-authorize.json"
@@ -160,12 +160,12 @@ case "${1:-}" in
     python3 -I "$HERE/redact.py" trace "$OUT/records/wrong-password.json" "$OUT/probe/wrong-password.probe.json" \
       > "$steps/18c-trace-wrong-password-mimic-probe.json"
     "$0" drift forward > "$steps/19-drift-forward.json"
-    # The rollback: the first Prompt ends native Connect (mimic and probe), drift PASS.
+    # The rollback to the file deployed before public access: the same two screens, drift PASS.
     "$0" apply rollback > "$steps/20-apply-rollback.json"
     "$0" drift rollback > "$steps/21-drift-rollback.json"
-    "$0" native rollback-first-prompt > "$steps/22-native-rollback.json"
+    "$0" native rollback > "$steps/22-native-rollback.json"
     "$0" probe rollback > "$steps/23-probe-rollback.json"
-    python3 -I "$HERE/redact.py" trace "$OUT/records/rollback-first-prompt.json" "$OUT/probe/rollback.probe.json" \
+    python3 -I "$HERE/redact.py" trace "$OUT/records/rollback.json" "$OUT/probe/rollback.probe.json" \
       > "$steps/23b-trace-rollback-mimic-probe.json"
     # Forward again: 2 screens again, drift PASS with the same pins.
     "$0" apply forward > "$steps/24-apply-forward.json"
