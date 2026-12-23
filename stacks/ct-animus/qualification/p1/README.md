@@ -885,8 +885,8 @@ receipt, a failed background run, uncommitted changes, or a file that changed du
 run ends it with an error and the list of differences. Values that vary (hashes, image
 IDs, some counters) are `"*"` there and must exist. Those two files are changed by hand
 and reviewed like code; no command writes them from a run. They were made from the
-receipts of the run below after going through each outcome. Cases 45, 46 and 121 hold the
-repeated result, and the changes since are added: among them, a wrongly configured user
+receipts of the run of `6f99af8` below after going through each outcome. Cases 45 and 46 hold
+the repeated result, and the changes since are added: among them, a wrongly configured user
 switch (36) now ends in the notice at once, without a code page for the other person. The same comparison alone:
 `python3 -I qualification/p1/check-receipts.py redesign RESULTS`.
 
@@ -899,17 +899,55 @@ subnet of their own, so both can run side by side.
 | `rollback/alkion-lan-20261223-rollback.yaml` | `216ea47836c138d9e0ef5f5803f7770a51628daa0c55acb271b0871db07b3552` |
 | `ops/check-alkion-lan-drift` | `68ea3a53a47671316f7a73b709f56053ac7d4406cd68f6f65dd563e71ccbe426` |
 | `qualification/p1/check-receipts.py` | `2950e09d4578b8ad39ad11b5845ce3a4b20647f1705ee9952fbf6f235eba7cc1` |
-| `qualification/p1/expected/redesign.json` | `47adbb5e00a4999b3f0e7751f00415888627c5d04fa8cf0cc5688527425cad68` |
+| `qualification/p1/expected/redesign.json` | `39ca1387f76d2f1c2bea03c82694cdc72f44caba2214d98ae7145f2bbb9cf7c3` |
 | `qualification/p1/expected/native.json` | `2468f5f314ac430e6e4b91f42f591bb7526ab0535f8381f946319302545925d4` |
 | `qualification/p1/redesign/actor.py` | `3bf4725842f6ceb117acc795eb21e891136a53d057b82e11b195bd2735ceb49b` |
-| `qualification/p1/redesign/seed.py` | `c5d5613df8df96e4db4698cde9ae3fb7f8771fcea58d7753b80acac7b21e40bb` |
+| `qualification/p1/redesign/seed.py` | `eb672d5af2321a51882e060192b47662167199719416691d875a537fb699c756` |
 | `qualification/p1/redesign/run.sh` | `0a43725a2cfe91addc69e2d1d917cfb66aad2f67c24242c34c2e10dad6a7d482` |
 | `qualification/p1/native/native.py` | `9069165cd74d632dc767511604b782de17002ecf42c5b7be76c9a0c7f8bb36ae` |
 | `qualification/p1/native/seed_native.py` | `ca419077c70d0e9fa74c2cf91342b09e29836e02c758f66fd329a460d5f0be7d` |
 | `qualification/p1/native/run.sh` | `d5a570508f3cee6222849f50e3626ea703c7364c0086f23aebb77e75c31a1e86` |
 
+**Run of both campaigns** (2026-12-23, infra `7e246b8`, clean tree at start and end, side by
+side). Image `sha256:fa5ecf4747129b906c25351f2b4f8ba9877228e59aedf8622b01d1abd3483b35`; the old one, for the first and the last
+steps, `sha256:a559a1eac5453110a703158d164a42cb0132a88a6b64bad9bccc5aed9af39b28`. The sha512 of the
+blueprint and the rollback file are the [pinned values](#pinned-reviewed-files-and-the-daily-check);
+neither they nor the drift check changed since.
+
+- `native/run.sh campaign` → 60 of 60 receipts as expected, `{"campaign": "done"}`, exit 0,
+  8 minutes. `SHA256SUMS` over 156 files
+  `c07001d63ac409720dc3f8aedb15fb7ca3f65aa20de1ca57562bfc187a48e2fb`.
+- `redesign/run.sh campaign` → all 191 receipts there, 3 not as expected, so
+  `{"campaign": "failed"}`, exit 1, 82 minutes. All three were errors in what was expected,
+  not in the login:
+  - 30f-02 and 30f-04 expected 2 return addresses. With the setting applied, 3 is right, as in
+    every other forward drift receipt from 19-12 on that passes.
+  - 121 expected a list of all live sessions. A session ends after 30 minutes, so the list
+    depended on how long the campaign ran; 13 older ones had ended, and none was there that
+    should not be.
+- Step 121 now names those of 19 accounts nobody may have let in that have a session or a
+  login event (which stays), and says whether the owner, signed in just before, has one. Its receipt was
+  made again afterwards **on the same instance** with the corrected step, after a fresh sign-in
+  equal to receipt 120; the other 190 are those of the run. With it, `check-receipts.py`
+  says 191 of 191 as expected, exit 0. `(export LC_ALL=C; sha256sum *.json | sha256sum)` over them:
+  `f7a94ff0d7f9f3e712ba8f8dd618ad12327c0a9cbd262256517aa2f7c19f7350`.
+- The corrected step fails when it should (tried in transactions that were rolled back, and
+  with a copy of the step): a session of an account of the list, a login event alone, no session
+  of the owner, a misspelt name.
+- The table of checksums above has the corrected `seed.py` and `expected/redesign.json`.
+- Native receipts 17 and 27 still count live sessions. They hold while that campaign needs less
+  than 30 minutes from its first sign-in; a slower run fails, it does not pass wrongly.
+
+The evidence hash (`qualification_sha256` of the strong policy in the server's private settings)
+is the output of this command in this folder, at the commit the server is set up from; the
+receipts count through their checksums above:
+
+```sh
+LC_ALL=C sha256sum README.md check-receipts.py expected/native.json expected/redesign.json | sha256sum
+```
+
 **Checked one by one after a review** (2026-12-23, over HTTP on one isolated instance, each
-form the first request of a new session). The two campaigns with this file are still to run.
+form the first request of a new session).
 
 | What | Result |
 | --- | --- |

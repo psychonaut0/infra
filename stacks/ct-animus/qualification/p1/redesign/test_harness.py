@@ -59,6 +59,28 @@ class HarnessTests(unittest.TestCase):
         self.assertIn('raise SystemExit("the instance lost its context")', seed)
         self.assertIn('    settle(instance)\n    return {"valid": valid', seed)
 
+    def test_accounts_that_must_stay_out_exist_and_never_sign_in_as_expected(self):
+        import ast
+        import json
+        tree = ast.parse((ROOT / 'seed.py').read_text())
+        values = {}
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and node.targets[0].id in ('ELIGIBLE', 'USERS', 'NEVER_SIGNED_IN'):
+                exec(compile(ast.Module([node], []), 'seed.py', 'exec'), values)
+        never = values['NEVER_SIGNED_IN']
+        self.assertEqual((len(set(never)), set(never) - set(values['USERS'])), (len(never), set()))
+        expected = json.loads((ROOT.parent / 'expected' / 'redesign.json').read_text())
+        self.assertEqual(expected['receipts']['121-sessions.json'], {
+            'never_but_signed_in': [], 'never_checked': len(never), 'owner_has_session': True, 'owner_has_login_event': True})
+
+        def signed_in(value):
+            if isinstance(value, dict):
+                yield value.get('session_user')
+                for inner in value.values():
+                    yield from signed_in(inner)
+        self.assertEqual(set(signed_in(expected['receipts'])) & set(never), set())
+        self.assertIn('t4-owner', set(signed_in(expected['receipts'])))
+
     def test_images_are_checked_by_their_files_before_use(self):
         script = (ROOT / 'run.sh').read_text()
         self.assertEqual(script.count('"$files" == "$expected"'), 1)
