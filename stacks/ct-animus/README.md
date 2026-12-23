@@ -700,7 +700,7 @@ source changes. Selecting the profile is a separate, owner-approved operator ste
   a 43-character S256 challenge and strict redirects only: the Android Dev callback,
   `http://127.0.0.1:43819/callback` and, with `ACCOUNT_RETURN_ADDRESS`, the server's own
   page. Port 43819 is Alkion's
-  documented Linux loopback callback; the private owner-token helper and the
+  documented Linux loopback callback; [`ops/owner-token.py`](backup/README.md#restore-from-the-nightly-copy) and the
   future Linux client share it. It is a fixed port, with no range or pattern, and
   a listener that cannot bind it fails. The password+TOTP login, the
   authorization flow and every other blueprint object are unchanged. Enrollment
@@ -764,7 +764,8 @@ do not let fresh init scripts invent replacement role passwords or provider keys
 Perform forward migrations deliberately. A DB downgrade/image rollback is not a
 recovery plan after schema changes; restore a compatible full bundle in isolation.
 Keep restoration closed if any identity, receipt, generation or client reconciliation
-prerequisite is missing. No restore automation is supplied by this configuration.
+prerequisite is missing. No restore automation is supplied by this configuration. This is about the coherent
+backup; what is used today is the [nightly copy](backup/README.md#restore-from-the-nightly-copy).
 
 Checklist exceptions/pending work: API external health probes as above; Portainer
 agent deferred (no management Docker socket or port 9001); onboot was enabled by the

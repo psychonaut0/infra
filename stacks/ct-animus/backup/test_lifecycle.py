@@ -3,6 +3,7 @@
 import contextlib
 import copy
 import fcntl
+import io
 import json
 from pathlib import Path
 import re
@@ -255,6 +256,40 @@ class LifecycleTests(unittest.TestCase):
             with self.subTest(args=args), patch.object(compose, 'compose', side_effect=AssertionError('bypass')):
                 with self.assertRaises(ValueError):
                     compose.launch(args, stack=self.root, control=self.control, hold=self.hold)
+
+    def refused(self, errors, *words):
+        """What the person sees of a refused command, how Docker was called, and the exit code."""
+        shown = io.StringIO()
+        result = subprocess.CompletedProcess([], 3, stderr=errors)
+        with patch.object(compose, 'external_control'), patch.object(compose.subprocess, 'run', return_value=result) as run, \
+                contextlib.redirect_stderr(shown):
+            code = compose.launch([*compose.OPERATOR, *words], stack=self.root, control=self.control, hold=self.hold)
+        return shown.getvalue(), run.call_args, code
+
+    def test_a_refused_command_shows_only_our_own_error_text(self):
+        docker = b' Container x Creating\nError response from daemon: secret at 10.0.0.1\n'
+        ours = b'{"time":"t","level":"INFO","error":"not this"}\n{"level":"ERROR","msg":"stopped","error":"recovery_unavailable","more":"secret"}\n'
+        shown, call, code = self.refused(docker + ours + docker, 'db', 'recovery-prepare')
+        self.assertEqual(shown, 'REFUSED: recovery_unavailable\n')
+        self.assertEqual(code, 3)
+        self.assertEqual(call.args[0][-7:], ['operator', 'run', '--rm', '-T', 'migrate', 'db', 'recovery-prepare'])
+        for errors in (docker, b'{"level":"ERROR","error":{"a":"secret"}}\n[1]\n\xff'):
+            with self.subTest(errors=errors):
+                shown, _, code = self.refused(errors, 'db', 'recovery-prepare')
+                self.assertNotIn('secret', shown)
+                self.assertIn('without a reason', shown)
+                self.assertEqual(code, 3)
+
+    def test_the_database_driver_text_of_a_migration_stays_hidden(self):
+        for words in ((), ('db', 'migrate')):
+            shown, _, _ = self.refused(b'{"level":"ERROR","error":"user=animus_admin host=secret"}', *words)
+            self.assertIn('without a reason', shown)
+            self.assertNotIn('secret', shown)
+
+    def test_a_start_still_says_nothing_of_docker(self):
+        with patch.object(compose.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1)) as run:
+            self.assertEqual(compose.compose(['up'], self.root), 1)
+        self.assertEqual(run.call_args.kwargs['stderr'], subprocess.DEVNULL)
 
     def resume_fixture(self):
         subject = capture.Capture({'spool': str(self.root), 'external_control': str(self.control), 'stop_seconds': 30})

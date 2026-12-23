@@ -7,18 +7,18 @@
 > the guard's settings, the drift check's units) to `/var/backup-export/ct-animus/`, and the nightly
 > restic snapshot carries them as `host-cfg-main/ct-animus/`. Writers are not stopped, the two
 > dumps are not taken at the same instant, the Authentik volumes and the API image are not
-> included, and a restore has not been rehearsed. The dumps carry no roles: the stack's own
-> `db/init-*.sh` create them from the restored `.env` on a fresh start. Restoring means: put the
-> private settings back, let both databases initialise empty with the API and Authentik stopped,
-> load each dump with `pg_restore`, then follow the Animus recovery procedure for a restore
-> (new generation, grants given again). The whole order is
+> included. The dumps carry no roles: the stack's own `db/init-*.sh` create them from the
+> restored `.env` on a fresh start. How to restore, and what of it has been tried, is
 > [below](#restore-from-the-nightly-copy).
 
 ## Restore from the nightly copy
 
-The door stays closed until the last step, and nothing here needs the internet. The order
-of steps 4 to 8 was rehearsed on 2026-12-23 with the real server program, a throw-away
-database and a made-up login; the whole on a real copy, with Authentik, not yet.
+The door stays closed until the last step. The machine needs the internet only for that step,
+and a new machine for step 1. On 2026-12-23 somebody who had only this guide went through it
+in a practice copy of the machine, with the real login and a year of made-up data: once on a
+wiped machine, once on the same one with a destroyed database. Both times everything came
+back. Not tried: making the container itself with its system, firewall, Docker and images (the
+beginning of step 1).
 
 | In the copy | What |
 | --- | --- |
@@ -30,44 +30,293 @@ If a file is missing, that night's export fails and lacks the archive it belongs
 others are there. Not in the copy: the images, the stack's files and the installed tools,
 which come from their archives and this repository, and the login's files in `/data`.
 
-1. **Keep the old machine off.** Two servers with one identity must never run together. On
-   the new one install the stack, its tools and the gate's files, and keep the door shut:
-   `door.py status` says CLOSED. Create `/etc/animus-control/startup-hold`.
-2. **Settings.** Put `.env`, `secrets/` and the files of `machine-config.tar.gz` back with
-   their owners and modes, and change what is new, such as the machine's address. Leave the
-   public address as it is. Leave the copy's `/etc/animus-control` unpacked somewhere else.
-3. **A fresh recovery number.** Write a new UUID as `HUB_RECOVERY_GENERATION` to
-   `/etc/animus-control/recovery.env`, never the old one. Note the old one from the copy's
-   `recovery.env`: step 5 needs it. Then `check-config.py --inspect-image`.
-4. **Both databases.** Start only them, empty, with
-   `compose.py up -d app-postgres auth-postgres`: the first start makes the roles from
-   `.env`. Then load each dump with `pg_restore`, `animus.dump` as `animus_admin` and
-   `authentik.dump` as `postgres`.
-5. **`db recovery-prepare`** through `compose.py --profile operator run --rm migrate`. It
-   needs no sign-in, but these files:
-   - a manifest of the copy's files with their SHA-256. The nightly copy has none: write one
-     and keep it.
-   - the preparation record: `kind` `restore`, `never_opened` false, `generation` the fresh
-     number, `previous_generation` the old one, `allowances` an empty list. Without the old
-     number, or with a wrong one, the command refuses.
+You need the four files, from `/var/backup-export/ct-animus/` on proxmoxmain or from the
+[nightly snapshot](../../../docs/recovery.md) (`host-cfg-main/ct-animus/`), the owner's
+password and code app, and about an hour. All commands run **as root on ct-animus, in
+`/opt/stacks/ct-animus`**, unless it says "on your computer". Steps 5, 7 and 8 can each be
+run again. A command that was refused says why.
 
-   Until it has run, the guarded start refuses, because database and recovery number
-   disagree. It closes the database and ends every right, reader, API token, connected app
-   and page session.
-6. **Start while still closed.** Remove the startup hold and start `animus-stack.service`.
-   The server runs and gives no personal data to anyone.
-7. **`db recovery-open`** with the repair record and the revision that step 5 printed. No
-   sign-in either. The server is open now and still gives nothing to anyone, because no
-   right is left. A normal grant only works from here on, not before.
-8. **The owner signs in at home and gives the rights back,** at `http://auth.lan` over the
-   operator's way through the Proxmox host. A sign-in on the public page is refused by the
-   commands. They ask the login directly inside this machine, so this works without
-   internet. For each app of the owner's, such as Alkion: `db grant-app` in its normal mode,
-   once to prepare, then to execute with a fresh token. API tokens and connected apps don't
-   come back; they are made anew on the account page.
-9. **Look:** the owner's data at home, and that the drift check passes.
-10. **The door last:** `door.py open`. The credentials of the tunnel are in the copy. The
-    phone signs in again.
+### The same machine with broken data
+
+The machine is healthy, only its data is not. Take a copy from before the damage: each
+night's export overwrites the last one on proxmoxmain, the snapshots keep the older ones.
+Shut the door and stop the stack:
+
+```sh
+/usr/local/lib/animus-door/door.py close
+systemctl stop animus-stack.service
+umask 077
+install -d -m 0700 /root/restore
+touch /etc/animus-control/startup-hold
+```
+
+That is all you need of step 1. Now bring the four files to `/root/restore`, with the first
+commands of step 2. Then this keeps what is on the machine, its settings included:
+
+```sh
+cd /root/restore && sha256sum *   # all four, the same sums as where they came from
+docker stop ct-animus-app-postgres-1 ct-animus-auth-postgres-1
+tar -czf /root/before-restore.tar.gz -C /var/lib/docker/volumes ct-animus_app-database ct-animus_auth-database \
+  -C / opt/stacks/ct-animus/.env opt/stacks/ct-animus/secrets etc/animus-control
+ls -lh /root/before-restore.tar.gz
+```
+
+**Only if the sums are the same and `tar` ended without an error**, remove the two databases:
+
+```sh
+docker rm ct-animus-app-postgres-1 ct-animus-auth-postgres-1
+docker volume rm ct-animus_app-database ct-animus_auth-database
+```
+
+Go on with the rest of step 2. It brings that night's settings too. Before step 3, this names
+the files that were changed since then (no word: none), for example by a new address of the
+server; keep the right ones:
+
+```sh
+install -d -m 0700 /root/kept && tar -C /root/kept -xzf /root/before-restore.tar.gz opt etc
+diff -q /root/kept/opt/stacks/ct-animus/.env .env
+diff -rq /root/kept/opt/stacks/ct-animus/secrets secrets
+```
+
+In step 5 say `"the same machine, its old databases removed"`. `/root/before-restore.tar.gz` and
+`/root/kept` hold every secret, so delete them when all is right.
+
+### The steps
+
+**1. The machine, with the door shut.** Keep the old machine off: two servers with one
+identity must never run together. The container comes first, as in
+[host reservation](../README.md#host-reservation-offline-creation-and-containment) and
+[the guard](../network/README.md). The guard's four values are in the copy; on proxmoxmain:
+
+```sh
+tar -xzOf /var/backup-export/ct-animus/machine-config.tar.gz etc/animus-ingress-guard/config.json
+```
+
+Make no passwords, users or settings: they come from the copy. Then this stack's files. **On the
+computer with this repository**, branch `master`, in its folder `stacks/ct-animus` (if step 3
+refuses later, the settings may belong to an older state of it):
+
+```sh
+git archive HEAD | ssh root@192.168.3.20 'install -d /opt/stacks/ct-animus && tar -C /opt/stacks/ct-animus -xf -'
+```
+
+Then the five program images. The server's and the login's come from their saved archives with
+`docker image load`, number 1 of [private delivery](../README.md#private-delivery-and-secrets).
+Their IDs must be `API_IMAGE_ID` and `AUTH_IMAGE_ID` in the copy's `.env`. If an archive is lost, a
+newly built image has another ID: then change name and ID there in step 2. The other three are
+public; on ct-animus:
+
+```sh
+cd /opt/stacks/ct-animus
+awk '/image: .*@sha256:/ {print $2}' docker-compose.yml gate/docker-compose.yml | xargs -n 1 docker pull
+```
+
+This puts the programs in their places and starts nothing. (The others that `ops/README.md`
+lists belong to the backup below that is not in use.)
+
+```sh
+cd /opt/stacks/ct-animus
+install -d /usr/local/lib/animus-backup /usr/local/lib/animus-door /etc/systemd/system/alkion-lan-drift.timer.d
+install -m 0755 backup/bundle.py backup/lifecycle.py backup/compose.py /usr/local/lib/animus-backup/
+install -m 0755 gate/door.py /usr/local/lib/animus-door/
+install -m 0644 gate/docker-compose.yml gate/Caddyfile gate/tunnel.yml /usr/local/lib/animus-door/
+install -m 0644 ops/animus-stack.service gate/animus-door.service ops/animus-report.service ops/animus-report.timer /etc/systemd/system/
+install -m 0644 ops/alkion-lan-drift-after-boot.conf /etc/systemd/system/alkion-lan-drift.timer.d/after-boot.conf
+systemctl daemon-reload
+/usr/local/lib/animus-door/door.py status   # "CLOSED. It stays closed after a restart."
+umask 077
+install -d -m 0700 /etc/animus-control /root/restore
+install -d -m 0700 -o 65532 -g 65532 /etc/animus-control/operations
+touch /etc/animus-control/startup-hold
+```
+
+**2. The settings.** Bring the four files over. **On your computer**, or from the folder where
+the snapshot was unpacked:
+
+```sh
+ssh root@192.168.3.2 'cd /var/backup-export/ct-animus && sha256sum *'
+ssh root@192.168.3.2 'tar -C /var/backup-export/ct-animus -cf - animus.dump authentik.dump private-config.tar.gz machine-config.tar.gz' |
+  ssh root@192.168.3.20 'tar -C /root/restore -xf -'
+```
+
+On ct-animus:
+
+```sh
+cd /root/restore && sha256sum *   # the same four sums
+tar -C / -xzpf private-config.tar.gz opt/stacks/ct-animus
+tar -C / -xzpf machine-config.tar.gz
+tar -C /root/restore -xzpf private-config.tar.gz etc/animus-control
+systemctl daemon-reload
+cd /opt/stacks/ct-animus
+ls -ld .env secrets   # .env: -rw-------, secrets: drwxr-x--- root 65532
+```
+
+The third `tar` lays the old recovery number beside the machine's own, never over it. If the
+machine has a new address, change it now in **two** files: `CT_IPV4` in `.env`, and `ct_ipv4`
+in `/etc/animus-ingress-guard/config.json`, where the second `tar` has put the old one. With a
+wrong one there, SSH and Docker stay off after the next start. Leave the public address as it is.
+
+**3. A new recovery number.** Never the old one, and only once:
+
+```sh
+cat > /etc/animus-control/recovery.env <<END
+HUB_RECOVERY_MODE=enforced
+HUB_RECOVERY_PROFILE=alkion-sync-v1
+HUB_RECOVERY_GENERATION=$(cat /proc/sys/kernel/random/uuid)
+END
+chmod 600 /etc/animus-control/recovery.env
+./check-config.py --inspect-image
+```
+
+Right: one line that begins with `PASS: secret-safe Compose; server at the PUBLIC address`.
+
+If you did this again after step 5, the database still has the first new number and refuses
+the second. Put the first one back into `recovery.env`: it is in the name of the folder that
+this shows.
+
+```sh
+ls -t /etc/animus-control/operations/restore-*/prepare.receipt.json | head -1
+```
+
+**4. Both databases.** They start empty and make their roles from `.env`:
+
+```sh
+/usr/local/lib/animus-backup/compose.py up -d app-postgres auth-postgres
+docker ps --format '{{.Names}}: {{.Status}}'   # again until both say "(healthy)"
+docker exec -i ct-animus-app-postgres-1 pg_restore --single-transaction -U animus_admin -d animus < /root/restore/animus.dump
+docker exec -i ct-animus-auth-postgres-1 pg_restore --single-transaction -U postgres -d authentik < /root/restore/authentik.dump
+```
+
+Right: `pg_restore` prints nothing, both times. Each dump goes in as a whole or not at all; an
+error with `already exists` means that this database wasn't empty, and nothing was changed.
+
+**5. Tell the database that it was restored.** Say between the quotes, in your own words, why
+the old machine can't come back by itself; that is kept with the papers of this restore:
+
+```sh
+python3 backup/nightly_restore.py prepare --copy /root/restore --old-machine "switched off, onboot=0"
+```
+
+Right: `PREPARED. The database is closed, revision …`. Every right, API token, connected app
+and page session has ended with that. Until it has run, step 6 refuses, because the database
+and the recovery number disagree. The files are in `/etc/animus-control/operations/`, in a
+folder with the new number. Keep them: the next restore needs them. If you load the dumps anew
+later, run this step again, and step 7 too.
+
+**6. Start while still closed.** It can take ten minutes:
+
+```sh
+rm /etc/animus-control/startup-hold
+systemctl reset-failed animus-stack.service   # an error here means nothing
+systemctl enable --now animus-stack.service
+docker ps --format '{{.Names}}: {{.Status}}'
+```
+
+Right: no error, and five containers are up. The server runs and gives no personal data to
+anyone. If it failed, or a start failed earlier, that is remembered and the next one refuses.
+Put right what was wrong, then:
+
+```sh
+/usr/local/lib/animus-backup/compose.py operator-resume
+systemctl start animus-stack.service
+```
+
+**7. Open the database.** The server still gives nothing to anyone, because no right is left:
+
+```sh
+python3 backup/nightly_restore.py open
+```
+
+Right: `OPEN, revision …`.
+
+**8. The owner signs in at home and gives the rights back.** The way goes through the
+machine and the Proxmox host. A sign-in on the public page is refused here. **On your
+computer**, in two terminals that stay open:
+
+```sh
+ssh -N -L 43819:127.0.0.1:43819 root@192.168.3.20   # ct-animus
+```
+
+```sh
+ssh -N -D 127.0.0.1:1080 root@192.168.3.2           # proxmoxmain
+```
+
+On ct-animus:
+
+```sh
+python3 ops/owner-token.py sign-in --out /etc/animus-control/operations/owner.token
+```
+
+It prints an address and waits five minutes. **On your computer**, in a third terminal, with
+that address between the quotes (`brave` or `google-chrome` in the place of `chromium` do too):
+
+```sh
+chromium --no-first-run --user-data-dir="$(mktemp -d)" --proxy-server=socks5://127.0.0.1:1080 'ADDRESS'
+```
+
+Sign in. The browser then says `Done. You can close this window.`, and ct-animus says
+`SIGNED IN`. Go on at once: the rights can only be given in the first five minutes after the
+code.
+
+```sh
+python3 backup/nightly_restore.py rights --owner-token /etc/animus-control/operations/owner.token
+```
+
+It shows which app had which rights and asks for each one; answer `yes` for Alkion. Right:
+`GIVEN BACK: Alkion`. If it says `reauthentication_required`, end the token, sign in and run
+it again. At the end, always:
+
+```sh
+python3 ops/owner-token.py end /etc/animus-control/operations/owner.token
+```
+
+Then close the two terminals. API tokens and connected apps don't come back; they are made
+anew on the account page.
+
+**9. Look.** The account pages answer only at the public address, so look at the counts of
+the restored database, and let the daily check run:
+
+```sh
+docker exec ct-animus-app-postgres-1 psql -X -U animus_admin -d animus -c "SELECT relname AS what, n_live_tup AS about_how_many FROM pg_stat_user_tables WHERE n_live_tup > 0 ORDER BY 2 DESC LIMIT 15"
+systemctl start alkion-lan-drift.service
+journalctl -u alkion-lan-drift.service -n 3 --no-pager
+```
+
+Right: the first rows count in the hundreds or thousands, and the check says
+`PASS: alkion-lan matches alkion-lan.yaml`.
+
+**10. The door last, and the two timers:**
+
+```sh
+/usr/local/lib/animus-door/door.py open   # "OPEN, connected to Cloudflare. It opens again after a restart."
+systemctl enable --now alkion-lan-drift.timer animus-report.timer
+systemctl list-timers alkion-lan-drift.timer animus-report.timer
+```
+
+Both timers must be listed: the daily check, and the hourly report to the home monitor. A new
+machine doesn't start by itself yet. **On proxmoxmain:** `pct set 117 --onboot 1`.
+
+If the door doesn't open, for example with `tunnel does not run`, all the rest is restored all
+the same, and it goes on trying by itself, also where it says `Close the door`; `door.py close`
+ends that. Look whether the machine has internet, and whether the tunnel with this ID is still
+there in Cloudflare's dashboard, under Networks > Tunnels:
+
+```sh
+curl -sI https://www.cloudflare.com | head -1   # any answer will do
+python3 -c 'import json; print(json.load(open("secrets/tunnel-credentials.json"))["TunnelID"])'
+```
+
+If it was deleted: `cloudflared tunnel create NAME` on your computer makes a new one and its
+credentials file, which goes [in the place of the old one](../README.md#private-files). Both names
+must then point to `<the new ID>.cfargotunnel.com`; keep their comment. Then `open` again.
+
+The phone will usually ask for a new sign-in, because it has renewed its old one since the
+copy was made. What it recorded stays on it. It sees by the new number that the server was
+restored and starts as on a first connection: what it recorded after the copy goes up again,
+and what was deleted on it after the copy comes back. After a minute or two its Profile page
+says `Last synced` with the time; `Sync now` there makes it try at once.
+
+When all is right, delete the copy, which holds every secret: `rm -r /root/restore`.
 
 Step 8 needs the real strong policy in `strong-auth-policy.commands.json`, so it works from
 the switch to the public address on. Before the switch the placeholder is there, and no
@@ -243,8 +492,8 @@ pending. The synthetic campaign below proves only its explicitly observed scope.
 
 ## Checks and campaign gate
 
-`python3 stacks/ct-animus/backup/test_backup.py` and
-`python3 stacks/ct-animus/backup/test_lifecycle.py` use deterministic fakes only.
+`python3 stacks/ct-animus/backup/test_backup.py`, `test_lifecycle.py` and
+`test_nightly_restore.py` beside it use deterministic fakes only.
 Run it through private `scripts/run-check`. The next checkpoint is independent
 source review, followed by explicit coordinator permission for the prepared
 namespace-only local synthetic campaign. No script here has been deployed and no
