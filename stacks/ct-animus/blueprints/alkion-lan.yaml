@@ -6,13 +6,19 @@
 # whose application policy passed. A false result, an error or a crash of a gate
 # REMOVES the stage it gates; disabled or deleted gate bindings do not (residual risk,
 # see qualification/p1/README.md), which is what ops/check-alkion-lan-drift detects.
+# Since 2026-12-23 the entry gate also limits guessing (ten sent password forms per
+# connection in any 15 minutes) and the TOTP page is shown only to an identified person;
+# rollback/alkion-lan-20261223-rollback.yaml brings back the file before that.
 # The replaced Prompt, consent and policy objects stay declared for the rollback
 # (rollback/alkion-lan-20261123-rollback.yaml). The worker applies every .yaml in this
 # directory: keep only this file here and install it by hidden file + rename.
 # Application issuance is CLOSED by default. The animus-lan-issuance-closed binding
 # is removed only when the operator selects the owner-commissioning profile through
 # the blueprint instance context (see stacks/ct-animus/README.md). That profile opens
-# the alkion-lan client alone, with S256 and exactly two strict redirects; enrollment
+# the alkion-lan client alone, with S256 and exactly two strict redirects, plus the one
+# in ANIMUS_ACCOUNT_RETURN_ADDRESS (environment of both Authentik containers) when that
+# is https://HOST[:PORT]/account/callback. The provider's list reads it only when this
+# file is applied: after changing it follow ops/README.md, "Return address"; enrollment
 # eligibility stays closed and no recovery flow is bound. It is not production P1
 # qualification: aggregate/perimeter qualification, strong-policy activation and the
 # pending-flow fence remain separate. Owner, memberships and grants are never seeded.
@@ -168,7 +174,7 @@ entries:
     id: normal-denied
     identifiers: {name: animus-lan-normal-denied}
     attrs:
-      deny_message: Sign-in couldn't be completed. Go back to Alkion and tap Connect again.
+      deny_message: Sign-in couldn't be completed. Go back to Alkion and tap Connect again. After several tries, wait 15 minutes first.
   - model: authentik_stages_consent.consentstage
     id: consent
     identifiers: {name: animus-lan-consent}
@@ -303,11 +309,16 @@ entries:
         # policies only for client_credentials and token exchange, which the token branch
         # refuses; core token code, not this policy, checks the S256 verifier.
         try:
+            import os
+            import re
             context = request.context
             path = request.http_request.path
             grant = context.get("oauth_grant_type")
             alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
-            redirects = ("dev.animusstudio.alkion.dev:/oauth2redirect", "http://127.0.0.1:43819/callback")
+            redirects = ["dev.animusstudio.alkion.dev:/oauth2redirect", "http://127.0.0.1:43819/callback"]
+            account = os.environ.get("ANIMUS_ACCOUNT_RETURN_ADDRESS", "")
+            if re.fullmatch(r"https://[a-z0-9.-]+(:[0-9]{1,5})?/account/callback", account):
+                redirects.append(account)
             if path == "/application/o/authorize/":
                 challenge = context.get("oauth_code_challenge")
                 return (
@@ -472,6 +483,8 @@ entries:
                 return None
         try:
             import multiprocessing
+            import os
+            import re
             from authentik.events.signals import get_login_event
             from authentik.flows.views.executor import SESSION_KEY_PLAN
             process = multiprocessing.current_process()
@@ -489,7 +502,10 @@ entries:
             app = context["application"]
             if app.provider_id != params.provider.pk or params.client_id != "alkion-lan" or params.provider.client_id != params.client_id:
                 return False
-            redirects = ("dev.animusstudio.alkion.dev:/oauth2redirect", "http://127.0.0.1:43819/callback")
+            redirects = ["dev.animusstudio.alkion.dev:/oauth2redirect", "http://127.0.0.1:43819/callback"]
+            account = os.environ.get("ANIMUS_ACCOUNT_RETURN_ADDRESS", "")
+            if re.fullmatch(r"https://[a-z0-9.-]+(:[0-9]{1,5})?/account/callback", account):
+                redirects.append(account)
             if params.grant_type != "authorization_code" or params.code_challenge_method != "S256" or params.redirect_uri not in redirects:
                 return False
             if not http.user.is_authenticated or http.user.pk != request.user.pk:
@@ -588,10 +604,29 @@ entries:
       execution_logging: false
       expression: |
         # Re-evaluated on every request while the username+password page is current.
-        # First run: start the ceremony clock before either factor. Later runs: accept
-        # only the same untouched envelope; never renew the time. Staleness is refused
-        # by the login gate, which re-checks everything.
+        # First, before anything else: a sent form claims one of the ten slots of its
+        # connection (an IPv4 address, an IPv6 /64). Also when it opens the session,
+        # because Authentik plans and handles the form in one request. No free slot or no
+        # usable address: refused before Authentik looks at the name or the password.
+        # cache.add is an INSERT on the primary key, so each slot has one winner; reading
+        # the ten keys first only spares lost inserts. Expiry is cut to whole seconds, so
+        # 901 keeps a slot for at least 900 s after its own use.
+        # Then, first run: start the ceremony clock before either factor. Later runs:
+        # accept only the same untouched envelope; never renew the time. Staleness is
+        # refused by the login gate, which re-checks everything.
         try:
+            if request.http_request.method not in ("GET", "HEAD", "OPTIONS"):
+                import ipaddress
+                from django.core.cache import cache
+                address = ak_client_ip  # Authentik's own reading of the client address
+                if address.version == 6:
+                    address = address.ipv4_mapped or ipaddress.IPv6Network((int(address) >> 64 << 64, 64))
+                if str(address) == "255.255.255.255":  # Authentik's stand-in for "unknown"
+                    return False
+                slots = ["animus-lan/password-try/" + str(address) + "/" + str(slot) for slot in range(10)]
+                taken = cache.get_many(slots)
+                if not any(cache.add(slot, "claimed", 901) for slot in slots if slot not in taken):
+                    return False
             import multiprocessing
             import re
             import time
@@ -640,6 +675,19 @@ entries:
                     and state["initial_session_user"] == principal and state["initial_login_event"] == initial_event)
         except Exception:
             return False
+  - model: authentik_policies_expression.expressionpolicy
+    id: code-page-policy
+    identifiers: {name: animus-lan-code-page}
+    attrs:
+      execution_logging: false
+      expression: |
+        # Convenience, never a security control: skips the TOTP page when this sign-in has
+        # identified nobody, so a form the entry gate refused ends at once in the notice.
+        # A wrong user name leaves an unsaved user without an ID in the plan. An error
+        # keeps the page (failure_result true). Skipping it grants nothing: the login gate
+        # wants the person's own confirmed TOTP device in every case.
+        user = request.context["flow_plan"].context.get("pending_user")
+        return user is not None and user.pk is not None
   - model: authentik_policies_expression.expressionpolicy
     id: login-gate-policy
     identifiers: {name: animus-lan-login-gate}
@@ -942,6 +990,8 @@ entries:
   #   4. the notice is bound (with no policy yet it denies everyone after login);
   #   5. only then are the two validator Prompts unbound (guarded removals). Their
   #      stage and policy objects stay declared for the rollback.
+  # The TOTP page is switched to re-evaluation before its own rule is bound: without a
+  # rule it is always shown. That rule's failure_result is true, unlike the gates'.
   - model: authentik_flows.flowstagebinding
     id: normal-identification-binding
     identifiers: {target: !KeyOf normal-flow, stage: !KeyOf normal-identification, order: 10}
@@ -963,8 +1013,12 @@ entries:
     identifiers: {target: !KeyOf normal-flow, stage: !KeyOf normal-identification, order: 10}
     attrs: {evaluate_on_plan: false, re_evaluate_policies: true, invalid_response_action: retry, policy_engine_mode: all}
   - model: authentik_flows.flowstagebinding
+    id: normal-code-binding
     identifiers: {target: !KeyOf normal-flow, stage: !KeyOf totp-validation, order: 30}
-    attrs: {evaluate_on_plan: true, re_evaluate_policies: false, invalid_response_action: retry}
+    attrs: {evaluate_on_plan: false, re_evaluate_policies: true, invalid_response_action: retry, policy_engine_mode: all}
+  - model: authentik_policies.policybinding
+    identifiers: {target: !KeyOf normal-code-binding, policy: !KeyOf code-page-policy, order: 0}
+    attrs: {negate: false, failure_result: true, enabled: true, timeout: 30}
   - model: authentik_flows.flowstagebinding
     identifiers: {target: !KeyOf normal-flow, stage: !KeyOf login, order: 50}
     attrs: {evaluate_on_plan: false, re_evaluate_policies: true, invalid_response_action: retry, policy_engine_mode: all}
@@ -1067,13 +1121,26 @@ entries:
       access_token_validity: minutes=10
       include_claims_in_id_token: true
       grant_types: [authorization_code, refresh_token]
-      redirect_uris:
-        - matching_mode: strict
-          redirect_uri_type: authorization
-          url: dev.animusstudio.alkion.dev:/oauth2redirect
-        - matching_mode: strict
-          redirect_uri_type: authorization
-          url: http://127.0.0.1:43819/callback
+      # Read only while this file is applied. An address that isn't
+      # https://HOST[:PORT]/account/callback can stand here but gets no code: both rules
+      # above ignore it, and the drift check reports it.
+      redirect_uris: !If
+        - !Env ANIMUS_ACCOUNT_RETURN_ADDRESS
+        - - matching_mode: strict
+            redirect_uri_type: authorization
+            url: dev.animusstudio.alkion.dev:/oauth2redirect
+          - matching_mode: strict
+            redirect_uri_type: authorization
+            url: http://127.0.0.1:43819/callback
+          - matching_mode: strict
+            redirect_uri_type: authorization
+            url: !Env ANIMUS_ACCOUNT_RETURN_ADDRESS
+        - - matching_mode: strict
+            redirect_uri_type: authorization
+            url: dev.animusstudio.alkion.dev:/oauth2redirect
+          - matching_mode: strict
+            redirect_uri_type: authorization
+            url: http://127.0.0.1:43819/callback
       property_mappings:
         - !KeyOf assurance-mapping
         - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-profile]]
