@@ -71,11 +71,9 @@ which come from their archives and this repository, and the login's files in `/d
 
 Step 8 needs the real strong policy in `strong-auth-policy.commands.json`, so it works from
 the switch to the public address on. Before the switch the placeholder is there, and no
-command that needs a strong sign-in passes: the normal grant is refused. Then the grant must
-be part of the preparation: before step 5 start the login too, and the owner signs in;
-`db grant-app --mode recovery` prepares the grant and prints its allowance, that allowance
-goes into the record's list, and the grant is executed with `--preparation-file` before
-step 7.
+command that needs a strong sign-in passes. The rights could then only come back with
+`db grant-app --mode recovery`, whose allowance has to be in the record of step 5. That needs
+a sign-in before step 5, while the guarded start still refuses, so this guide doesn't cover it.
 
 `db recovery-review` is no step of this. It decides about single old changes that a phone or
 app reports as uncertain. The fields of all files are described in the server's recovery
