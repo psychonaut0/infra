@@ -309,6 +309,26 @@ class Life(Base):
             self.assertEqual(code, 0, said)
         self.assertEqual(self.door.container_ids(), [])
 
+    def test_status_when_docker_fails(self):
+        real, values = self.door.command, self.door.settings()
+        closed = (3, 'CLOSED. It stays closed after a restart.')
+        self.assertEqual(self.door.status(), closed)
+        self.door.load_rule(values)
+        self.door.start(values)
+        for fails, text in (('inspect', 'Docker cannot describe them'), ('ps', 'Docker does not answer')):
+            with self.subTest(fails=fails):
+                def command(arguments, **options):
+                    if arguments[:2] == ['docker', fails]:
+                        self.door.need(fails != 'ps', 'docker ps failed: no')
+                        return subprocess.CompletedProcess(arguments, 1, '[]', 'no such object')
+                    return real(arguments, **options)
+                with mock.patch.object(self.door, 'command', command):
+                    code, said = self.door.status()
+                self.assertEqual(code, 1, said)
+                self.assertRegex(said, f'^NOT KNOWN.*{text}.*$')
+        self.door.stop()
+        self.assertEqual(self.door.status(), closed)
+
     def test_close_without_docker(self):
         values = self.door.settings()
         self.door.load_rule(values)
