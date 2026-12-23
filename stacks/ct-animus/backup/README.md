@@ -16,7 +16,8 @@
 The door stays closed until the last step, and nothing on the machine needs the internet.
 The whole order was gone through on 2026-12-23 in a practice copy of the machine, with the
 real login and a year of made-up data; the commands of steps 5, 7 and 8 were tried after that
-with the real server program and a made-up login. Not tried yet: a really new machine (step 1).
+with the real server program and a made-up login. Not tried yet as a whole: a really new
+machine (step 1), and [the same machine](#the-same-machine-with-broken-data).
 
 | In the copy | What |
 | --- | --- |
@@ -33,6 +34,37 @@ You need the four files, from `/var/backup-export/ct-animus/` on proxmoxmain or 
 password and code app, and about an hour. All commands run **as root on ct-animus, in
 `/opt/stacks/ct-animus`**, unless it says "on your computer". Steps 5, 7 and 8 can each be
 run again. A command that was refused says why.
+
+### The same machine with broken data
+
+The machine is healthy, only its data is not. Take a copy from before the damage: each
+night's export overwrites the last one on proxmoxmain, the snapshots keep the older ones.
+Shut the door and stop the stack:
+
+```sh
+/usr/local/lib/animus-door/door.py close
+systemctl stop animus-stack.service
+umask 077
+install -d -m 0700 /root/restore
+touch /etc/animus-control/startup-hold
+```
+
+That is all you need of step 1. Now put the four files into `/root/restore` and look that they
+are whole; only then go on. This keeps what is there, and then removes the two databases:
+
+```sh
+cd /root/restore && sha256sum *   # all four, the same sums as where they came from
+docker stop ct-animus-app-postgres-1 ct-animus-auth-postgres-1
+tar -C /var/lib/docker/volumes -czf /root/broken-databases.tar.gz ct-animus_app-database ct-animus_auth-database
+ls -lh /root/broken-databases.tar.gz   # there, and no error above: only then the next two lines
+docker rm ct-animus-app-postgres-1 ct-animus-auth-postgres-1
+docker volume rm ct-animus_app-database ct-animus_auth-database
+```
+
+Go on at step 2. In step 5 say `"the same machine, its old databases removed"`.
+`/root/broken-databases.tar.gz` holds everything, so delete it when all is right.
+
+### The steps
 
 **1. The machine, with the door shut.** Keep the old machine off: two servers with one
 identity must never run together. A new one is made as in
@@ -64,9 +96,11 @@ ls -ld .env secrets   # .env: -rw-------, secrets: drwxr-x--- root 65532
 ```
 
 The third `tar` lays the old recovery number beside the machine's own, never over it. If the
-machine has a new address, change it in `.env` now. Leave the public address as it is.
+machine has a new address, change it now in **two** files: `CT_IPV4` in `.env`, and `ct_ipv4`
+in `/etc/animus-ingress-guard/config.json`, where the second `tar` has put the old one. With a
+wrong one there, SSH and Docker stay off after the next start. Leave the public address as it is.
 
-**3. A new recovery number.** Never the old one:
+**3. A new recovery number.** Never the old one, and only once:
 
 ```sh
 cat > /etc/animus-control/recovery.env <<END
@@ -80,16 +114,25 @@ chmod 600 /etc/animus-control/recovery.env
 
 Right: one line that begins with `PASS: secret-safe Compose; server at the PUBLIC address`.
 
+If you did this again after step 5, the database still has the first new number and refuses
+the second. Put the first one back into `recovery.env`: it is in the name of the folder that
+this shows.
+
+```sh
+ls -t /etc/animus-control/operations/restore-*/prepare.receipt.json | head -1
+```
+
 **4. Both databases.** They start empty and make their roles from `.env`:
 
 ```sh
 /usr/local/lib/animus-backup/compose.py up -d app-postgres auth-postgres
 docker ps --format '{{.Names}}: {{.Status}}'   # again until both say "(healthy)"
-docker exec -i ct-animus-app-postgres-1 pg_restore -U animus_admin -d animus < /root/restore/animus.dump
-docker exec -i ct-animus-auth-postgres-1 pg_restore -U postgres -d authentik < /root/restore/authentik.dump
+docker exec -i ct-animus-app-postgres-1 pg_restore --single-transaction -U animus_admin -d animus < /root/restore/animus.dump
+docker exec -i ct-animus-auth-postgres-1 pg_restore --single-transaction -U postgres -d authentik < /root/restore/authentik.dump
 ```
 
-Right: `pg_restore` prints nothing, both times.
+Right: `pg_restore` prints nothing, both times. Each dump goes in as a whole or not at all; an
+error with `already exists` means that this database wasn't empty, and nothing was changed.
 
 **5. Tell the database that it was restored.** Say in your own words how the old machine is
 kept off; that is kept with the papers of this restore:
@@ -101,19 +144,26 @@ python3 backup/nightly_restore.py prepare --copy /root/restore --old-machine "sw
 Right: `PREPARED. The database is closed, revision …`. Every right, API token, connected app
 and page session has ended with that. Until it has run, step 6 refuses, because the database
 and the recovery number disagree. The files are in `/etc/animus-control/operations/`, in a
-folder with the new number. Keep them: the next restore needs them.
+folder with the new number. Keep them: the next restore needs them. If you load the dumps anew
+later, run this step again, and step 7 too.
 
 **6. Start while still closed.** It can take ten minutes:
 
 ```sh
 rm /etc/animus-control/startup-hold
 systemctl reset-failed animus-stack.service   # an error here means nothing
-systemctl start animus-stack.service
+systemctl enable --now animus-stack.service
 docker ps --format '{{.Names}}: {{.Status}}'
 ```
 
 Right: no error, and five containers are up. The server runs and gives no personal data to
-anyone.
+anyone. If it failed, or a start failed earlier, that is remembered and the next one refuses.
+Put right what was wrong, then:
+
+```sh
+/usr/local/lib/animus-backup/compose.py operator-resume
+systemctl start animus-stack.service
+```
 
 **7. Open the database.** The server still gives nothing to anyone, because no right is left:
 
@@ -189,13 +239,15 @@ systemctl list-timers alkion-lan-drift.timer animus-report.timer
 
 Both timers must be listed: the daily check, and the hourly report to the home monitor. On a
 new machine the report and the check's `after-boot.conf` are missing; install them as in
-[hourly report](../ops/README.md#hourly-report).
+[hourly report](../ops/README.md#hourly-report). A new machine doesn't start by itself yet
+either. **On proxmoxmain:** `pct set 117 --onboot 1`.
 
-The phone goes on by itself. It sees by the new number that the server was restored and
-starts as on a first connection, so what it recorded after the copy goes up again. After a
-minute or two its Profile page says `Last synced` with the time. It asks for a new sign-in
-only if that sign-in is younger than the copy. When all is right, delete the copy, which holds
-every secret: `rm -r /root/restore`.
+The phone will usually ask for a new sign-in, because it has renewed its old one since the
+copy was made. What it recorded stays on it. After the sign-in it sees by the new number that
+the server was restored and starts as on a first connection, so what it recorded after the
+copy goes up again. After a minute or two its Profile page says `Last synced` with the time.
+
+When all is right, delete the copy, which holds every secret: `rm -r /root/restore`.
 
 Step 8 needs the real strong policy in `strong-auth-policy.commands.json`, so it works from
 the switch to the public address on. Before the switch the placeholder is there, and no
