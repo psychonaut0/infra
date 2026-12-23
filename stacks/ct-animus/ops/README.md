@@ -310,12 +310,13 @@ The answer must have a line that begins with `CLOSED. It stays closed`. With
 
 **From anywhere else, also from a phone.** Cloudflare's dashboard, the zone, DNS, Records:
 
-1. Open the records `hub` and `auth` and note their target.
+1. Open the records `hub` and `auth` and note their target and their comment.
 2. Delete both. New requests then no longer get through at Cloudflare, at once.
 3. Back home, close the door on the machine as well: it stayed as it was.
 
-To put them back: add a record of the type CNAME for each name, with the same target,
-proxied. Delete them, don't switch them to "DNS only": what that does with a tunnel isn't
+To put them back: add a record of the type CNAME for each name, with the same target and
+comment, proxied. Without the comment the tools of the switch take it for somebody else's.
+Delete them, don't switch them to "DNS only": what that does with a tunnel isn't
 described.
 
 #### The alarms
