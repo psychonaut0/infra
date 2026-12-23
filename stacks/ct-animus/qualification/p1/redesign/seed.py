@@ -48,6 +48,11 @@ USERS = {
         "session", "new", "right", "eleventh", "names", "network", "ipv4", "open", "address", "peer", "window",
         "cross", "burst")},
 }
+# Accounts no step of the campaign may let in: refused, over 300 s, deactivated on the way,
+# forged or redirected, without a code app, and those that only try passwords or stop at the code page.
+NEVER_SIGNED_IN = (
+    "t4-inactive", "t4-notp", "t4-slow-a", "p1r-slow-d", "p1r-slow-e", "p1r-forge", "p1g-redir", "p1g-deact", "p1g-deact-b",
+    *("pa-limit-" + name for name in ("session", "new", "right", "names", "network", "ipv4", "address", "peer", "cross", "burst")))
 NORMAL = "animus-lan-normal"
 WINDOW_SLOTS = "animus-lan/password-try/2001:db8:ffff:c::/64/"  # the /64 of actor.py's WINDOW
 
@@ -444,9 +449,22 @@ def age_slots(seconds, limit):
 
 
 def sessions():
-    """Authenticated-session owners (usernames only, synthetic)."""
+    """Which of the accounts nobody may have let in were let in after all. A session ends after
+    30 minutes, its login event stays, so either one counts: the answer doesn't depend on how
+    long the campaign ran. The owner, who signed in just before (step 120), shows that sessions
+    are seen at all. A name that doesn't exist is an error, so the step has no result."""
     from authentik.core.models import AuthenticatedSession
-    return {"authenticated_sessions": sorted(s.user.username for s in AuthenticatedSession.objects.select_related("user"))}
+    from authentik.events.models import Event, EventAction
+
+    def session(user):
+        return AuthenticatedSession.objects.filter(user=user).exists()
+
+    def login(user):
+        return Event.objects.filter(action=EventAction.LOGIN, user__pk=user.pk).exists()
+    owner = User.objects.get(username="t4-owner")
+    never = [User.objects.get(username=name) for name in NEVER_SIGNED_IN]
+    return {"owner_has_session": session(owner), "owner_has_login_event": login(owner), "never_checked": len(never),
+            "never_but_signed_in": sorted(user.username for user in never if session(user) or login(user))}
 
 
 if PHASE.startswith("inject:"):
