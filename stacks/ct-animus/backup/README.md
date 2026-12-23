@@ -13,11 +13,11 @@
 
 ## Restore from the nightly copy
 
-The door stays closed until the last step, and nothing on the machine needs the internet.
-The whole order was gone through on 2026-12-23 in a practice copy of the machine, with the
-real login and a year of made-up data; the commands of steps 5, 7 and 8 were tried after that
-with the real server program and a made-up login. Not tried yet as a whole: a really new
-machine (step 1), and [the same machine](#the-same-machine-with-broken-data).
+The door stays closed until the last step, and only that step needs the internet on the
+machine. The whole order was gone through twice on 2026-12-23 in a practice copy of the
+machine, with the real login and a year of made-up data, the second time by somebody who had
+only this guide. Not tried: making the container itself with its system, firewall and Docker
+(the beginning of step 1).
 
 | In the copy | What |
 | --- | --- |
@@ -49,33 +49,57 @@ install -d -m 0700 /root/restore
 touch /etc/animus-control/startup-hold
 ```
 
-That is all you need of step 1. Now put the four files into `/root/restore` and look that they
-are whole; only then go on. This keeps what is there, and then removes the two databases:
+That is all you need of step 1. Now bring the four files to `/root/restore`, with the first
+commands of step 2. Then this keeps what is on the machine, its settings included:
 
 ```sh
 cd /root/restore && sha256sum *   # all four, the same sums as where they came from
 docker stop ct-animus-app-postgres-1 ct-animus-auth-postgres-1
-tar -C /var/lib/docker/volumes -czf /root/broken-databases.tar.gz ct-animus_app-database ct-animus_auth-database
-ls -lh /root/broken-databases.tar.gz   # there, and no error above: only then the next two lines
+tar -czf /root/before-restore.tar.gz -C /var/lib/docker/volumes ct-animus_app-database ct-animus_auth-database \
+  -C / opt/stacks/ct-animus/.env opt/stacks/ct-animus/secrets etc/animus-control
+ls -lh /root/before-restore.tar.gz
+```
+
+**Only if the sums are the same and `tar` ended without an error**, remove the two databases:
+
+```sh
 docker rm ct-animus-app-postgres-1 ct-animus-auth-postgres-1
 docker volume rm ct-animus_app-database ct-animus_auth-database
 ```
 
-Go on at step 2. In step 5 say `"the same machine, its old databases removed"`.
-`/root/broken-databases.tar.gz` holds everything, so delete it when all is right.
+Go on with the rest of step 2. It brings that night's settings too: if you changed one since
+then, for example the server's address, compare them with the kept ones before step 3. In step 5
+say `"the same machine, its old databases removed"`. `/root/before-restore.tar.gz` holds every
+secret, so delete it when all is right.
 
 ### The steps
 
 **1. The machine, with the door shut.** Keep the old machine off: two servers with one
-identity must never run together. A new one is made as in
-[host reservation](../README.md#host-reservation-offline-creation-and-containment),
-[images and files](../README.md#private-delivery-and-secrets),
-[the guard](../network/README.md), [the tools](../ops/README.md#installation-prerequisites) and
-[the door](../README.md#install-or-change). This part has not been tried as a whole.
-Leave out every step there that makes new passwords, users or settings, and don't start the
-stack: all that comes from the copy. Then:
+identity must never run together. The container comes first, as in
+[host reservation](../README.md#host-reservation-offline-creation-and-containment) and
+[the guard](../network/README.md), with the four values that `machine-config.tar.gz` of the copy
+has in `etc/animus-ingress-guard/config.json`; then the program images, number 1 of
+[private delivery](../README.md#private-delivery-and-secrets). Make no passwords, users or
+settings: they come from the copy.
+
+Then this stack's files. **On the computer with this repository**, branch `master`, in its folder
+`stacks/ct-animus` (if step 3 refuses later, the settings may belong to an older state of it):
 
 ```sh
+git archive HEAD | ssh root@192.168.3.20 'install -d /opt/stacks/ct-animus && tar -C /opt/stacks/ct-animus -xf -'
+```
+
+On ct-animus. This puts the programs in their places and starts nothing:
+
+```sh
+cd /opt/stacks/ct-animus
+install -d /usr/local/lib/animus-backup /usr/local/lib/animus-door /etc/systemd/system/alkion-lan-drift.timer.d
+install -m 0755 backup/bundle.py backup/lifecycle.py backup/compose.py /usr/local/lib/animus-backup/
+install -m 0755 gate/door.py /usr/local/lib/animus-door/
+install -m 0644 gate/docker-compose.yml gate/Caddyfile gate/tunnel.yml /usr/local/lib/animus-door/
+install -m 0644 ops/animus-stack.service gate/animus-door.service ops/animus-report.service ops/animus-report.timer /etc/systemd/system/
+install -m 0644 ops/alkion-lan-drift-after-boot.conf /etc/systemd/system/alkion-lan-drift.timer.d/after-boot.conf
+systemctl daemon-reload
 /usr/local/lib/animus-door/door.py status   # "CLOSED. It stays closed after a restart."
 umask 077
 install -d -m 0700 /etc/animus-control /root/restore
@@ -83,10 +107,19 @@ install -d -m 0700 -o 65532 -g 65532 /etc/animus-control/operations
 touch /etc/animus-control/startup-hold
 ```
 
-**2. The settings.** Put the four files into `/root/restore`. Then:
+**2. The settings.** Bring the four files over. **On your computer**, or from the folder where
+the snapshot was unpacked:
 
 ```sh
-cd /root/restore && sha256sum *   # the same sums as where they came from
+ssh root@192.168.3.2 'cd /var/backup-export/ct-animus && sha256sum *'
+ssh root@192.168.3.2 'tar -C /var/backup-export/ct-animus -cf - animus.dump authentik.dump private-config.tar.gz machine-config.tar.gz' |
+  ssh root@192.168.3.20 'tar -C /root/restore -xf -'
+```
+
+On ct-animus:
+
+```sh
+cd /root/restore && sha256sum *   # the same four sums
 tar -C / -xzpf private-config.tar.gz opt/stacks/ct-animus
 tar -C / -xzpf machine-config.tar.gz
 tar -C /root/restore -xzpf private-config.tar.gz etc/animus-control
@@ -134,8 +167,8 @@ docker exec -i ct-animus-auth-postgres-1 pg_restore --single-transaction -U post
 Right: `pg_restore` prints nothing, both times. Each dump goes in as a whole or not at all; an
 error with `already exists` means that this database wasn't empty, and nothing was changed.
 
-**5. Tell the database that it was restored.** Say in your own words how the old machine is
-kept off; that is kept with the papers of this restore:
+**5. Tell the database that it was restored.** Say between the quotes, in your own words, why
+the old machine can't come back by itself; that is kept with the papers of this restore:
 
 ```sh
 python3 backup/nightly_restore.py prepare --copy /root/restore --old-machine "switched off, onboot=0"
@@ -233,19 +266,30 @@ Right: the first rows count in the hundreds or thousands, and the check says
 
 ```sh
 /usr/local/lib/animus-door/door.py open   # "OPEN, connected to Cloudflare. It opens again after a restart."
-systemctl enable --now alkion-lan-drift.timer
+systemctl enable --now alkion-lan-drift.timer animus-report.timer
 systemctl list-timers alkion-lan-drift.timer animus-report.timer
 ```
 
-Both timers must be listed: the daily check, and the hourly report to the home monitor. On a
-new machine the report and the check's `after-boot.conf` are missing; install them as in
-[hourly report](../ops/README.md#hourly-report). A new machine doesn't start by itself yet
-either. **On proxmoxmain:** `pct set 117 --onboot 1`.
+Both timers must be listed: the daily check, and the hourly report to the home monitor. A new
+machine doesn't start by itself yet. **On proxmoxmain:** `pct set 117 --onboot 1`.
+
+If the door doesn't open, all the rest is restored all the same, and the door goes on trying by
+itself. Look whether the machine has internet, and whether the tunnel is still there in
+Cloudflare's dashboard under Networks > Tunnels. This shows its ID:
+
+```sh
+python3 -c 'import json; print(json.load(open("/opt/stacks/ct-animus/secrets/tunnel-credentials.json"))["TunnelID"])'
+```
+
+If it was deleted, make a new one, put its credentials file
+[in the place of the old one](../README.md#private-files), let both names point to it, and
+`open` again.
 
 The phone will usually ask for a new sign-in, because it has renewed its old one since the
-copy was made. What it recorded stays on it. After the sign-in it sees by the new number that
-the server was restored and starts as on a first connection, so what it recorded after the
-copy goes up again. After a minute or two its Profile page says `Last synced` with the time.
+copy was made. What it recorded stays on it. It sees by the new number that the server was
+restored and starts as on a first connection: what it recorded after the copy goes up again,
+and what was deleted on it after the copy comes back. After a minute or two its Profile page
+says `Last synced` with the time; `Sync now` there makes it try at once.
 
 When all is right, delete the copy, which holds every secret: `rm -r /root/restore`.
 
