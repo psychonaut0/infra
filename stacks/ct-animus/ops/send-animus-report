@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """The hourly report of this machine to the monitor at home.
 
-It is good when the login's event list holds fewer than ten failed sign-ins of the last
-hour, and the last run of the daily setup check passed and is younger than 26 hours.
-Anything it can't find out is bad. The reason is a few fixed words: never a name, an
-address or a token. No report at all is the monitor's own alarm.
+It has two halves, an entry of the monitor each, so that one trouble doesn't hide the
+other: fewer than ten failed sign-ins in the login's event list of the last hour; and the
+last run of the daily setup check passed and is younger than 26 hours. Anything it can't
+find out is bad. The reason is a few fixed words: never a name, an address or a token.
+The second entry also waits for the report: it is sent last, and only when the first was
+taken, so a missing report is that entry's alarm, and one alarm.
 
 Run as root on the CT by animus-report.timer. It only reads: the event list through
 `docker exec` and `psql` in a read-only transaction, the check's result from systemd.
 
-Exit 0: the monitor took the report, good or bad. 1: it didn't. 2: broken settings.
+Exit 0: the monitor took both halves, good or bad. 1: it didn't. 2: broken settings.
 """
 import argparse
 import http.client
@@ -26,8 +28,14 @@ import urllib.request
 SETTINGS = Path("/opt/stacks/ct-animus/secrets/report.env")
 DB_CONTAINER = "ct-animus-auth-postgres-1"
 CHECK_UNIT = "alkion-lan-drift.service"
+# The monitor's keys of its two entries: "Animus failed sign-ins", then "Animus report
+# and setup check", the one that waits for the report.
+SIGN_INS_ENTRY = "important_animus-failed-sign-ins"
+CHECK_ENTRY = "important_animus-report-and-setup-check"
 TOO_MANY = 10
 CHECK_MAX_AGE = 26 * 3600
+# So long after a start of the machine, a check that has not run yet is no failure.
+JUST_STARTED = 600
 # Waits for a check that is running, and between the tries to reach the monitor.
 RUNNING_WAITS = (10,) * 6
 SEND_WAITS = (20, 60, 120)
@@ -61,14 +69,13 @@ def read_settings(path, owner=0):
             if not separator or key in values:
                 raise BadSettings("the settings file has a broken or doubled line")
             values[key] = value.strip()
-    if set(values) != {"REPORT_URL", "REPORT_TOKEN"}:
-        raise BadSettings("the settings file must have exactly REPORT_URL and REPORT_TOKEN")
-    if not re.fullmatch(r"https?://[A-Za-z0-9.-]{1,200}(:[0-9]{1,5})?/[A-Za-z0-9._/-]{1,200}/external",
-                        values["REPORT_URL"]):
-        raise BadSettings("REPORT_URL is not the monitor's address of the report")
+    if set(values) != {"MONITOR_URL", "REPORT_TOKEN"}:
+        raise BadSettings("the settings file must have exactly MONITOR_URL and REPORT_TOKEN")
+    if not re.fullmatch(r"https?://[A-Za-z0-9.-]{1,200}(:[0-9]{1,5})?", values["MONITOR_URL"]):
+        raise BadSettings("MONITOR_URL must be the monitor's address without a path")
     if not re.fullmatch(r"[A-Za-z0-9._~+/=-]{32,200}", values["REPORT_TOKEN"]):
         raise BadSettings("REPORT_TOKEN must be at least 32 letters and digits")
-    return values["REPORT_URL"], values["REPORT_TOKEN"]
+    return values["MONITOR_URL"], values["REPORT_TOKEN"]
 
 
 def output_of(command, runner, text=None):
@@ -91,7 +98,15 @@ def failed_sign_ins(container, runner):
     return "too many failed sign-ins" if int(printed.strip()) >= TOO_MANY else None
 
 
-def setup_check(runner, now, sleep):
+def read_uptime(path=Path("/proc/uptime")):
+    """Seconds since the machine started; without an answer, long ago."""
+    try:
+        return float(path.read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return float("inf")
+
+
+def setup_check(runner, now, sleep, uptime):
     """A reason why the report is bad, or None, from the last run of the daily check."""
     command = ["systemctl", "show", CHECK_UNIT, "--timestamp=unix", "--property=LoadState", "--property=ActiveState",
                "--property=SubState", "--property=Result", "--property=ExecMainStatus",
@@ -115,7 +130,7 @@ def setup_check(runner, now, sleep):
         return "the setup check failed"
     ended = re.fullmatch(r"@([0-9]{1,12})(\.[0-9]+)?", unit.get("ExecMainExitTimestamp", ""))
     if not ended or int(ended[1]) == 0:
-        return "the setup check has not run"
+        return None if uptime() < JUST_STARTED else "the setup check has not run"
     return "the setup check is older than 26 hours" if now() - int(ended[1]) >= CHECK_MAX_AGE else None
 
 
@@ -126,11 +141,11 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def send(url, token, reasons, sleep):
-    """True once the monitor has taken the report; else the last answer in fixed words."""
-    query = {"success": "false" if reasons else "true"}
-    if reasons:
-        query["error"] = "; ".join(reasons)
+def send(url, token, reason, sleep):
+    """True once the monitor has taken this half; else the last answer in fixed words."""
+    query = {"success": "false" if reason else "true"}
+    if reason:
+        query["error"] = reason
     request = urllib.request.Request(f"{url}?{urllib.parse.urlencode(query)}", data=b"", method="POST",
                                      headers={"Authorization": f"Bearer {token}"})
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
@@ -151,7 +166,8 @@ def send(url, token, reasons, sleep):
         sleep(waits.pop(0))
 
 
-def main(argv=None, runner=subprocess.run, now=time.time, sleep=time.sleep, owner=0, out=sys.stdout):
+def main(argv=None, runner=subprocess.run, now=time.time, sleep=time.sleep, owner=0, out=sys.stdout,
+         uptime=read_uptime):
     parser = argparse.ArgumentParser(description="Send this machine's hourly report to the monitor at home.")
     parser.add_argument("--settings", type=Path, default=SETTINGS, help="the private file with address and token")
     parser.add_argument("--db-container", default=DB_CONTAINER, help="the Auth PostgreSQL container")
@@ -164,13 +180,15 @@ def main(argv=None, runner=subprocess.run, now=time.time, sleep=time.sleep, owne
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", args.db_container):
         print("report not sent: invalid container name", file=out)
         return 2
-    reasons = [reason for reason in (failed_sign_ins(args.db_container, runner), setup_check(runner, now, sleep))
-               if reason]
-    said = f"bad ({'; '.join(reasons)})" if reasons else "good"
-    delivered = send(url, token, reasons, sleep)
-    if delivered is not True:
-        print(f"report not delivered: {said}; the monitor gave {delivered}", file=out)
-        return 1
+    sign_ins = failed_sign_ins(args.db_container, runner)
+    check = setup_check(runner, now, sleep, uptime)
+    said = ", ".join(f"{half} {f'bad ({reason})' if reason else 'good'}"
+                     for half, reason in (("sign-ins", sign_ins), ("setup check", check)))
+    for entry, reason in ((SIGN_INS_ENTRY, sign_ins), (CHECK_ENTRY, check)):
+        delivered = send(f"{url}/api/v1/endpoints/{entry}/external", token, reason, sleep)
+        if delivered is not True:
+            print(f"report not delivered: {said}; the monitor gave {delivered}", file=out)
+            return 1
     print(f"report sent: {said}", file=out)
     return 0
 

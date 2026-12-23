@@ -288,6 +288,27 @@ class Life(Base):
             code, said = self.close()
         self.assertEqual((code, said.count('Failed on the way'), blocked in said), (1, 4, False), said)
 
+    def test_close_when_inspect_fails(self):
+        real, values = self.door.command, self.door.settings()
+        self.door.load_rule(values)
+        self.door.start(values)
+        def command(arguments, **options):
+            if arguments[:2] == ['docker', 'inspect']:
+                return subprocess.CompletedProcess(arguments, 1, '[]', 'no such object')
+            if arguments[:2] == ['docker', 'rm'] and keeps:
+                return subprocess.CompletedProcess(arguments, 1, '', 'no')
+            return real(arguments, **options)
+        with mock.patch.object(self.door, 'command', command):
+            keeps = True
+            code, said = self.close()
+            self.assertEqual(code, 1, said)
+            self.assertIn('a container is still there', said)
+            self.assertIn('removing the containers: the containers are still there', said)
+            keeps = False
+            code, said = self.close()
+            self.assertEqual(code, 0, said)
+        self.assertEqual(self.door.container_ids(), [])
+
     def test_close_without_docker(self):
         values = self.door.settings()
         self.door.load_rule(values)

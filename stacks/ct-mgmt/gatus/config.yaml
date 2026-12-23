@@ -242,6 +242,7 @@ endpoints:
     conditions:
       - "[CONNECTED] == true"
       - "[STATUS] == 200"
+      - "[BODY].status == ok"
     alerts:
       - type: telegram
 
@@ -255,6 +256,7 @@ endpoints:
     conditions:
       - "[CONNECTED] == true"
       - "[STATUS] == 200"
+      - "[BODY].status == ok"
     alerts:
       - type: telegram
 
@@ -343,6 +345,11 @@ endpoints:
   # New security notices of the three programs in front of the data, from each
   # project's own list at GitHub. Two entries each: the notice one tells at once, and
   # stays quiet while the list can't be read; the list one tells when that lasts a day.
+  # A notice comes again every day until its ID is in the settings: a second one, newer
+  # than a first that is still open, would else say nothing.
+  # 23h, not 24h: Gatus looks only at a failed look, every 6 hours, whether that long has
+  # passed since it sent, and 24 hours after the sending it has not quite, so the next
+  # message would come after 30.
   # Without an account GitHub allows 60 requests an hour from one address; these take
   # 24 a day. The "(INVALID)" text is what Gatus puts in place of a value it can't
   # read (v5.37.0, tried by gatus/check_animus.py): try it again with a new version.
@@ -357,7 +364,8 @@ endpoints:
         failure-threshold: 1
         # A "resolved" would only mean the list could not be read for a while.
         send-on-resolved: false
-        description: "A security notice that is not handled. Its ID is in the condition below."
+        minimum-reminder-interval: 23h
+        description: "A security notice is not handled. Below stands only the newest ID: read all that are newer than the handled one, the newest need not be the worst."
 
   - name: "Animus notice list: authentik"
     group: important
@@ -382,7 +390,8 @@ endpoints:
         failure-threshold: 1
         # A "resolved" would only mean the list could not be read for a while.
         send-on-resolved: false
-        description: "A security notice that is not handled. Its ID is in the condition below."
+        minimum-reminder-interval: 23h
+        description: "A security notice is not handled. Below stands only the newest ID: read all that are newer than the handled one, the newest need not be the worst."
 
   - name: "Animus notice list: Caddy"
     group: important
@@ -407,7 +416,8 @@ endpoints:
         failure-threshold: 1
         # A "resolved" would only mean the list could not be read for a while.
         send-on-resolved: false
-        description: "A security notice that is not handled. Its ID is in the condition below."
+        minimum-reminder-interval: 23h
+        description: "A security notice is not handled. Below stands only the newest ID: read all that are newer than the handled one, the newest need not be the worst."
 
   - name: "Animus notice list: cloudflared"
     group: important
@@ -562,11 +572,22 @@ endpoints:
 # --- Reports that are pushed here ---
 
 external-endpoints:
-  # ct-animus sends it every hour (stacks/ct-animus/ops/send-animus-report): fewer than
-  # ten failed sign-ins in that hour and the last daily setup check passed. A bad one is
-  # an alarm at once. Gatus looks for a missing one once per interval and then asks
-  # whether one came within it, so that alarm comes 1h40 to 3h20 after the last report.
-  - name: Animus hourly report
+  # ct-animus sends both every hour (stacks/ct-animus/ops/send-animus-report), so that
+  # one trouble doesn't hide the other. A bad one is an alarm at once. The program sends
+  # the first one first and the second only when the first was taken: the second alone
+  # waits for the report, so a missing report is one alarm. Gatus looks for a missing
+  # one once per interval and then asks whether one came within it, so that alarm comes
+  # 1h40 to 3h20 after the last report.
+  - name: Animus failed sign-ins
+    group: important
+    token: "${ANIMUS_REPORT_TOKEN}"
+    alerts:
+      - type: telegram
+        failure-threshold: 1
+        success-threshold: 1
+        description: "Ten or more failed sign-ins within an hour, or the login's events can't be read. The reason stands on the status page."
+
+  - name: Animus report and setup check
     group: important
     token: "${ANIMUS_REPORT_TOKEN}"
     heartbeat:
@@ -575,4 +596,4 @@ external-endpoints:
       - type: telegram
         failure-threshold: 1
         success-threshold: 1
-        description: "Bad or missing report of ct-animus. The reason stands on the status page."
+        description: "No report from ct-animus, or its daily setup check is not good. The reason stands on the status page."

@@ -189,9 +189,15 @@ def is_shut(table):
 
 # --- the containers ----------------------------------------------------------
 
+def container_ids():
+    """What `docker ps` lists. Whether something is still there is asked here:
+    a failing `docker inspect` must not look like "none"."""
+    return command(['docker', 'ps', '-aq', '--no-trunc', '--filter',
+                    f'label=com.docker.compose.project={PROJECT}'], timeout=20).stdout.split()
+
+
 def containers():
-    ids = command(['docker', 'ps', '-aq', '--no-trunc', '--filter',
-                   f'label=com.docker.compose.project={PROJECT}'], timeout=20).stdout.split()
+    ids = container_ids()
     if not ids:
         return {}
     # One of them may vanish in between; what is left still counts.
@@ -219,14 +225,14 @@ def start(values):
 def stop():
     """By label, so it also works with broken settings. Removed containers can't
     be started by accident."""
-    ids = list(containers())
+    ids = container_ids()
     if ids:
         try:
             command(['docker', 'stop', '--time', '5', *ids], check=False, timeout=20)
         except subprocess.TimeoutExpired:
             pass  # Removing by force comes next.
         command(['docker', 'rm', '--force', *ids], check=False, timeout=30)
-    need(not containers(), 'the containers are still there')
+    need(not container_ids(), 'the containers are still there')
 
 
 def wrong_containers():
@@ -374,7 +380,7 @@ def not_closed():
     ask('is-enabled', ('disabled', 'masked', 'not-found'), 'the unit may start after a restart')
     ask('is-active', ('inactive', 'failed', 'unknown'), 'the unit may still run')
     try:
-        if containers():
+        if container_ids():
             reasons.append('a container is still there')
     except ERRORS as error:
         left = left_processes()

@@ -28,6 +28,8 @@ NOW = 1_800_000_000
 TOKEN = 'T0ken-that-must-never-show-' + 'a' * 24
 PASSED = {'LoadState': 'loaded', 'ActiveState': 'inactive', 'SubState': 'dead', 'Result': 'success',
           'ExecMainStatus': '0', 'ExecMainExitTimestamp': f'@{NOW - 3600}'}
+SIGN_INS, CHECK = (f'/api/v1/endpoints/important_animus-{name}/external'
+                   for name in ('failed-sign-ins', 'report-and-setup-check'))
 RUNNING = PASSED | {'ActiveState': 'activating', 'SubState': 'start', 'ExecMainExitTimestamp': ''}
 
 
@@ -72,9 +74,10 @@ class Report(unittest.TestCase):
         self.addCleanup(self.monitor.shutdown)
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
-        self.url = f'http://127.0.0.1:{self.monitor.server_address[1]}/api/v1/endpoints/important_x/external'
-        self.settings = self.write(f'# comment\nREPORT_URL={self.url}\nREPORT_TOKEN={TOKEN}\n')
+        self.url = f'http://127.0.0.1:{self.monitor.server_address[1]}'
+        self.settings = self.write(f'# comment\nMONITOR_URL={self.url}\nREPORT_TOKEN={TOKEN}\n')
         self.failed, self.units, self.commands, self.slept = '0', [PASSED], [], []
+        self.up = 3600.0
 
     def write(self, text, mode=0o600):
         path = Path(self.directory.name) / 'report.env'
@@ -98,7 +101,7 @@ class Report(unittest.TestCase):
     def run_report(self, *extra):
         out = io.StringIO()
         status = report.main(['--settings', str(self.settings), *extra], runner=self.runner, now=lambda: NOW,
-                             sleep=self.slept.append, owner=os.getuid(), out=out)
+                             sleep=self.slept.append, owner=os.getuid(), out=out, uptime=lambda: self.up)
         self.assertNotIn(TOKEN, out.getvalue())
         self.assertNotIn('127.0.0.1', out.getvalue())
         for command, text in self.commands:
@@ -106,24 +109,24 @@ class Report(unittest.TestCase):
         return status, out.getvalue()
 
     def sent(self):
-        """The one report the monitor got: its success and reason."""
-        self.assertEqual(len(self.monitor.received), 1, self.monitor.received)
-        path, query, authorization = self.monitor.received.pop()
-        self.assertEqual(path, '/api/v1/endpoints/important_x/external')
-        self.assertEqual(authorization, f'Bearer {TOKEN}')
-        return query['success'], query.get('error')
+        """What the monitor got: the two halves in order, each with its success and reason."""
+        received, self.monitor.received = self.monitor.received, []
+        self.assertEqual([entry[0] for entry in received], [SIGN_INS, CHECK])
+        self.assertEqual({entry[2] for entry in received}, {f'Bearer {TOKEN}'})
+        return [(query['success'], query.get('error')) for _, query, _ in received]
 
-    def check(self, success, reason):
+    def check(self, sign_ins=None, setup=None):
+        """Runs the report; each half is good, or bad with these words."""
         status, out = self.run_report()
-        self.assertEqual((status, self.sent()), (0, (success, reason)), out)
+        wanted = [('false', reason) if reason else ('true', None) for reason in (sign_ins, setup)]
+        self.assertEqual((status, self.sent()), (0, wanted), out)
 
     def test_failed_sign_ins_on_both_sides_of_the_limit(self):
-        for count, expected in (('0', ('true', None)), ('9', ('true', None)),
-                                ('10', ('false', 'too many failed sign-ins')),
-                                ('4000', ('false', 'too many failed sign-ins'))):
+        for count, reason in (('0', None), ('9', None), ('10', 'too many failed sign-ins'),
+                              ('4000', 'too many failed sign-ins')):
             with self.subTest(count):
                 self.failed = count
-                self.check(*expected)
+                self.check(sign_ins=reason)
 
     def test_the_count_is_read_only_and_of_the_last_hour(self):
         self.run_report('--db-container', 'some-db')
@@ -137,7 +140,7 @@ class Report(unittest.TestCase):
         for value in (None, OSError('no docker'), subprocess.TimeoutExpired('docker', 30), '', 'x', '1\n2'):
             with self.subTest(repr(value)):
                 self.failed = value
-                self.check('false', "the login's event list can't be read")
+                self.check(sign_ins="the login's event list can't be read")
 
     def test_the_setup_check(self):
         day = 26 * 3600
@@ -156,19 +159,41 @@ class Report(unittest.TestCase):
                 ('no answer from systemd', None, "the setup check can't be asked")):
             with self.subTest(name):
                 self.units = [unit]
-                self.check('true' if reason is None else 'false', reason)
+                self.check(setup=reason)
 
     def test_a_running_check_is_waited_for(self):
         self.units = [RUNNING, RUNNING, PASSED]
-        self.check('true', None)
+        self.check()
         self.assertEqual(self.slept, [10, 10])
         self.units, self.slept = [RUNNING], []
-        self.check('false', 'the setup check is still running')
+        self.check(setup='the setup check is still running')
         self.assertEqual(self.slept, [10] * 6)
 
     def test_both_reasons(self):
         self.failed, self.units = '12', [PASSED | {'ExecMainStatus': '1', 'Result': 'exit-code'}]
-        self.check('false', 'too many failed sign-ins; the setup check failed')
+        self.check('too many failed sign-ins', 'the setup check failed')
+
+    def test_just_after_a_start_a_check_that_has_not_run_is_no_failure(self):
+        never = PASSED | {'ExecMainExitTimestamp': ''}
+        for up, reason in ((0.0, None), (599.9, None), (600.0, 'the setup check has not run'),
+                           (float('inf'), 'the setup check has not run')):
+            with self.subTest(up=up):
+                self.up, self.units = up, [never]
+                self.check(setup=reason)
+        # Everything else counts from the first minute.
+        self.up = 30.0
+        self.units = [never | {'Result': 'exit-code', 'ExecMainStatus': '1'}]
+        self.check(setup='the setup check failed')
+        self.units = [PASSED | {'ExecMainExitTimestamp': f'@{NOW - 27 * 3600}'}]
+        self.check(setup='the setup check is older than 26 hours')
+
+    def test_the_uptime_is_read(self):
+        file = Path(self.directory.name) / 'uptime'
+        file.write_text('123.45 678.90\n')
+        self.assertEqual(report.read_uptime(file), 123.45)
+        file.write_text('')
+        self.assertEqual(report.read_uptime(file), float('inf'))
+        self.assertEqual(report.read_uptime(file.with_name('none')), float('inf'))
 
     def test_a_monitor_that_does_not_take_it(self):
         for name, answers, said in (('401', [401], 'HTTP 401'), ('500', [500], 'HTTP 500'),
@@ -177,31 +202,39 @@ class Report(unittest.TestCase):
                 self.monitor.received, self.monitor.answers, self.slept = [], list(answers), []
                 status, out = self.run_report()
                 self.assertEqual(status, 1, out)
-                self.assertIn(f'not delivered: good; the monitor gave {said}', out)
+                self.assertIn(f'not delivered: sign-ins good, setup check good; the monitor gave {said}', out)
                 self.assertEqual(self.slept, [20, 60, 120])
-                # Four tries with the same words, and the redirect was not followed.
-                self.assertEqual(len(self.monitor.received), 4)
-                self.assertEqual({entry[0] for entry in self.monitor.received},
-                                 {'/api/v1/endpoints/important_x/external'})
+                # Four tries of the first half, the redirect was not followed, and the half
+                # that stops the monitor's waiting is not sent.
+                self.assertEqual([entry[0] for entry in self.monitor.received], [SIGN_INS] * 4)
+
+    def test_the_second_half_alone_not_taken(self):
+        self.monitor.answers = [200, 404]
+        status, out = self.run_report()
+        self.assertEqual(status, 1, out)
+        self.assertIn('the monitor gave HTTP 404', out)
+        self.assertEqual([entry[0] for entry in self.monitor.received], [SIGN_INS] + [CHECK] * 4)
 
     def test_a_monitor_that_comes_back(self):
         self.monitor.answers = [500, None, 200]
         status, out = self.run_report()
-        self.assertEqual((status, len(self.monitor.received), self.slept), (0, 3, [20, 60]), out)
+        self.assertEqual((status, [entry[0] for entry in self.monitor.received], self.slept),
+                         (0, [SIGN_INS] * 3 + [CHECK], [20, 60]), out)
 
     def test_nobody_listens(self):
-        self.settings = self.write(f'REPORT_URL=http://127.0.0.1:1/a/external\nREPORT_TOKEN={TOKEN}\n')
+        self.settings = self.write(f'MONITOR_URL=http://127.0.0.1:1\nREPORT_TOKEN={TOKEN}\n')
         status, out = self.run_report()
         self.assertEqual(status, 1)
         self.assertIn('the monitor gave no answer', out)
 
     def test_broken_settings_send_nothing(self):
-        good = f'REPORT_URL={self.url}\nREPORT_TOKEN={TOKEN}\n'
-        for name, text, mode in (('open to others', good, 0o640), ('no token', f'REPORT_URL={self.url}\n', 0o600),
+        good = f'MONITOR_URL={self.url}\nREPORT_TOKEN={TOKEN}\n'
+        for name, text, mode in (('open to others', good, 0o640), ('no token', f'MONITOR_URL={self.url}\n', 0o600),
                                  ('doubled', good + good, 0o600), ('extra', good + 'OTHER=1\n', 0o600),
-                                 ('short token', f'REPORT_URL={self.url}\nREPORT_TOKEN=abc\n', 0o600),
+                                 ('short token', f'MONITOR_URL={self.url}\nREPORT_TOKEN=abc\n', 0o600),
                                  ('token with a space', good.replace(TOKEN, TOKEN + ' x'), 0o600),
-                                 ('address with a query', good.replace('/external', '/external?x=1'), 0o600),
+                                 ('address with a path', good.replace(self.url, self.url + '/api'), 0o600),
+                                 ('address with a query', good.replace(self.url, self.url + '?x=1'), 0o600),
                                  ('address with a user', good.replace('//', '//user:pw@'), 0o600),
                                  ('the placeholder', good.replace(TOKEN, 'REPLACE_WITH_THE_TOKEN'), 0o600)):
             with self.subTest(name):
@@ -222,8 +255,7 @@ class Report(unittest.TestCase):
     def test_the_example_needs_only_a_token(self):
         text = (HERE / 'report.env.example').read_text()
         url, token = report.read_settings(self.write(text.replace('REPLACE_WITH_THE_TOKEN', 'f' * 64)), os.getuid())
-        self.assertTrue(url.endswith('/api/v1/endpoints/important_animus-hourly-report/external'))
-        self.assertEqual(token, 'f' * 64)
+        self.assertEqual((url, token), ('http://192.168.3.12:8080', 'f' * 64))
 
 
 if __name__ == '__main__':
