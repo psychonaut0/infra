@@ -159,6 +159,13 @@ Install the launcher before commissioning; never restore that control from a sta
 backup. Direct Docker/Compose commands remain administrator authority and bypass
 the supported hold contract.
 
+The launcher accepts only two of the forms below: starting the two databases, and the
+`migrate` container with its commands. It answers every other one, such as the first start
+of the login, with `operator launcher blocked`. On a new machine without real data, run
+those with plain `docker compose` from this folder instead (tried on a practice copy,
+2026-12-23). Once the machine is set up, the login and the API start only with
+`animus-stack.service`.
+
 Do not use an unrestricted first `/usr/local/lib/animus-backup/compose.py up -d`: it would publish login
 before an operator password was established. Keep `auth-server` stopped until the
 one-time hashed bootstrap below has succeeded and been removed. First prepare
