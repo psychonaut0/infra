@@ -71,7 +71,9 @@ systemctl enable --now animus-stack.service
 
 Start stops any preexisting response owners first, validates holds/control/DB
 status, starts only databases, then force-recreates response owners with current
-environment. Failure drains owners and persists stop-intent. No automatic process
+environment. The databases get 200 s, the login with worker and server 420 s: after a
+power cut everything starts at once and is slow. Failure drains owners and persists
+stop-intent. No automatic process
 restart loop bypasses the gate. A crash alerts; the operator investigates before:
 
 ```sh
@@ -290,15 +292,66 @@ machine.
 
 ### What to do
 
+`ct-animus` in the `ssh` lines is `root@192.168.3.20`. A computer that doesn't know the short name
+needs the long one.
+
+#### Close the door
+
+**At home, or on any computer that reaches the machine.** This is the real way, take it
+whenever you can:
+
+```sh
+ssh ct-animus /usr/local/lib/animus-door/door.py close
+```
+
+The answer must have a line that begins with `CLOSED. It stays closed`. With
+`NOT CONFIRMED CLOSED`, run it again; if that doesn't help, take the other way too.
+`status` instead of `close` only looks, and `open` opens again.
+
+**From anywhere else, also from a phone.** Cloudflare's dashboard, the zone, DNS, Records:
+
+1. Open the records `hub` and `auth` and note their target.
+2. Delete both. New requests then no longer get through at Cloudflare, at once.
+3. Back home, close the door on the machine as well: it stayed as it was.
+
+To put them back: add a record of the type CNAME for each name, with the same target,
+proxied. Delete them, don't switch them to "DNS only": what that does with a tunnel isn't
+described.
+
+#### The alarms
+
 **Both `hub` entries.** Both red: the server or the machine is down; look at
-`systemctl status animus-stack.service` here. Only the public ones red: the way to it is
-broken, or closed by you: `/usr/local/lib/animus-door/door.py status`, then the home line
+`systemctl status animus-stack.service` and `docker ps -a` here. After a power cut the
+unit may be `activating` for ten minutes. If it has `failed`, nothing starts by itself any
+more: [these three commands](#initial-adoption-and-routine-commands). After a start the server
+waits up to three minutes for a slow login before it answers. If the unit is active and
+the `api` container has exited, the login took longer: `systemctl restart animus-stack.service`.
+Only the public ones red: the way to it is broken, or closed by you: `/usr/local/lib/animus-door/door.py status`, then the home line
 and Cloudflare's status. With the door closed, `hub public`, `login public` and the four
 closed paths are all told; plain HTTP stays green, because Cloudflare refuses it first.
 
+**`login public` alone, both `hub` entries green.** The server answers, but nobody can sign
+in, and the phone doesn't sync. The phone keeps recording. The login is down, or the way to
+it through the gate. Look here:
+
+```sh
+docker ps -a --filter name=ct-animus-auth
+curl -s -o /dev/null -w '%{http_code}\n' "http://$(docker port ct-animus-auth-server-1 9000)/application/o/alkion-lan/.well-known/openid-configuration"
+```
+
+- A container has exited or isn't `healthy`: wait five minutes after a start, it may only be
+  slow. Then `systemctl restart animus-stack.service`, never a `docker restart`. That takes
+  up to ten minutes and stops the server meanwhile. If it fails:
+  [these three commands](#initial-adoption-and-routine-commands).
+- All three are healthy, but the second command doesn't say `200`: the login's setup is
+  damaged. `systemctl start alkion-lan-drift.service`, then
+  `journalctl -u alkion-lan-drift.service -n 50`.
+- It says `200`: the login is well, its part of the gate isn't. Compare the installed
+  `/usr/local/lib/animus-door/Caddyfile` with `gate/Caddyfile`, then `door.py close` and
+  `door.py open`. Still red: look at the record `auth` at Cloudflare.
+
 **A closed place, while the public names answer.** Something is open that must not be, or
-the refusal is no longer the gate's. Close the door
-(`/usr/local/lib/animus-door/door.py close`), compare the installed
+the refusal is no longer the gate's. [Close the door](#close-the-door), compare the installed
 `/usr/local/lib/animus-door/Caddyfile` with `gate/Caddyfile`, run `gate/check-all.sh` on a
 workstation, and open again when the cause is gone. **Plain HTTP** alone: look at the zone's
 rules at Cloudflare; "Always Use HTTPS" there turns the refusal into a redirect.
@@ -333,13 +386,88 @@ here.
 
 | Entry and reason | What to do |
 | --- | --- |
-| `failed sign-ins`: `too many failed sign-ins` | Ten or more in the last hour. From where, which name: in Authentik's admin pages, Events, filter "Login Failed", for wrong passwords and codes; names that no account has are not there, [list them](#names-without-an-account). Your own typing: it ends by itself. Somebody else: close the door. A refused **code** means that the password was right: change it at once. |
+| `failed sign-ins`: `too many failed sign-ins` | Ten or more in the last hour. From where, which name: in Authentik's admin pages, Events, filter "Login Failed", for wrong passwords and codes; names that no account has are not there, [list them](#names-without-an-account). Your own typing: it ends by itself. Somebody else: close the door. A refused **code** means that the password was right: [change it at once](#the-password-is-known-or-codes-are-refused). If your own right codes are refused, look there too. |
 | `failed sign-ins`: `the login's event list can't be read` | `docker ps`: is `ct-animus-auth-postgres-1` up and healthy? |
-| `report and setup check`: `the setup check failed` | `journalctl -u alkion-lan-drift.service -n 50` lists the differences. A change you don't know: close the door first. After the repair: `systemctl start alkion-lan-drift.service`. |
+| `report and setup check`: `the setup check failed` | `journalctl -u alkion-lan-drift.service -n 50` lists the differences. Just after a start of the machine: the check may have been faster than a slow start, so run it again first (`systemctl start alkion-lan-drift.service`). A change you don't know: close the door first. After the repair: `systemctl start alkion-lan-drift.service`. |
 | … `the setup check has not run`, `… older than 26 hours` | `systemctl status alkion-lan-drift.timer`, then start the service once. |
 | … `the setup check is unknown`, `… can't be asked` | Its units are gone or systemd doesn't answer: `systemctl daemon-reload`, `systemctl status alkion-lan-drift.service`. |
 | … `the setup check is still running` | It takes seconds. `systemctl status alkion-lan-drift.service`. |
 | `report and setup check`, no reason: no report | This machine or `animus-report.timer` is off, ct-mgmt can't be reached, the token differs (the journal then says `HTTP 401`), or the monitor didn't take the other half. |
+
+#### The password is known, or codes are refused
+
+Somebody who has the password but not the code app can't get in. But every wrong code
+doubles the wait before the next one is looked at: ten make about nine minutes, twenty
+about six days. The right code is refused for so long too, also yours. So do these in
+order. `NAME` is the account's name; put it in everywhere.
+
+Each command is there twice: for the machine itself, and as one line for another computer.
+
+**1. Close the door:** [here is how](#close-the-door). Otherwise the wait comes back at once.
+
+**2. Change the password.** It asks twice and shows nothing while you type. A lot of
+technical lines come first. At the end it must say `Password changed successfully`.
+
+```sh
+docker exec -it ct-animus-auth-worker-1 ak changepassword NAME
+```
+
+```sh
+ssh -t ct-animus docker exec -it ct-animus-auth-worker-1 ak changepassword NAME
+```
+
+If you use the old password anywhere else, change it there too.
+
+**3. Lift the wait.** The last line must say `wait lifted, devices: 1`, or more if there are
+recovery codes. With `no such account` the name is wrong.
+
+```sh
+docker exec -e WHO=NAME ct-animus-auth-worker-1 ak shell -c "import os; from authentik.stages.authenticator import devices_for_user; who = User.objects.filter(username=os.environ[\"WHO\"]).first(); found = [d for d in devices_for_user(who) if hasattr(d, \"throttle_reset\")] if who else []; [d.throttle_reset() for d in found]; print(\"wait lifted, devices:\", len(found)) if who else print(\"no such account, nothing changed\")" 2>&1 | grep -v '^{'
+```
+
+```sh
+ssh ct-animus 'docker exec -e WHO=NAME ct-animus-auth-worker-1 ak shell -c "import os; from authentik.stages.authenticator import devices_for_user; who = User.objects.filter(username=os.environ[\"WHO\"]).first(); found = [d for d in devices_for_user(who) if hasattr(d, \"throttle_reset\")] if who else []; [d.throttle_reset() for d in found]; print(\"wait lifted, devices:\", len(found)) if who else print(\"no such account, nothing changed\")"' 2>&1 | grep -v '^{'
+```
+
+**4. End what is still signed in.** A new password doesn't do that: open browsers and the
+phone go on. Leave this out if only codes were refused, because then nobody got in. Do it if
+you see a sign-in that wasn't yours, or aren't sure. The phone then has to sign in again.
+
+```sh
+docker exec -e WHO=NAME ct-animus-auth-worker-1 ak shell -c "import os; from authentik.providers.oauth2 import models as m; who = User.objects.filter(username=os.environ[\"WHO\"]).first(); sets = [AuthenticatedSession.objects.filter(user=who)] + [t.objects.including_expired().filter(user=who) for t in (m.AuthorizationCode, m.AccessToken, m.RefreshToken)] if who else []; counts = [s.count() for s in sets]; [s.delete() for s in sets]; print(\"ended, sessions, codes, access, refresh:\", *counts) if who else print(\"no such account, nothing changed\")" 2>&1 | grep -v '^{'
+```
+
+```sh
+ssh ct-animus 'docker exec -e WHO=NAME ct-animus-auth-worker-1 ak shell -c "import os; from authentik.providers.oauth2 import models as m; who = User.objects.filter(username=os.environ[\"WHO\"]).first(); sets = [AuthenticatedSession.objects.filter(user=who)] + [t.objects.including_expired().filter(user=who) for t in (m.AuthorizationCode, m.AccessToken, m.RefreshToken)] if who else []; counts = [s.count() for s in sets]; [s.delete() for s in sets]; print(\"ended, sessions, codes, access, refresh:\", *counts) if who else print(\"no such account, nothing changed\")"' 2>&1 | grep -v '^{'
+```
+
+Somebody who did get in could also have made a token or connected an app. This ends all
+tokens, connected apps and open account pages, of everybody. The phone's own access and all
+data stay as they are; tokens have to be made again, other apps connected again.
+
+```sh
+/usr/local/lib/animus-backup/compose.py --profile operator run --rm migrate db revoke-access
+```
+
+```sh
+ssh ct-animus /usr/local/lib/animus-backup/compose.py --profile operator run --rm migrate db revoke-access
+```
+
+It must print one line with `api_tokens`, `app_connections` and `page_sessions`; zeros are
+fine. No such line: nothing was ended, so leave the door closed.
+
+**5. Open the door:** `/usr/local/lib/animus-door/door.py open`, or
+`ssh ct-animus /usr/local/lib/animus-door/door.py open`. If you took the names away at
+Cloudflare, [put them back](#close-the-door) too. Then sign in once with the new password. If
+the page says that you should wait 15 minutes, do that: it takes ten tries in 15 minutes from
+one connection.
+
+Tried on 2026-12-23 with a throw-away copy of our login
+(`local/animus-auth:2026.8.7-class-isolation-80cd4c66c08a`), its code app and our setup.
+After nine wrong codes the right one was refused; right after step 3 it was taken. After step
+2 the old password was refused and the new one taken, but the open browser and the app's
+token went on; after step 4 neither did. `revoke-access` was not part of that.
+`ops/check-report-events.py` runs steps 2 to 4 again as they stand here.
 
 #### Names without an account
 
@@ -415,6 +543,6 @@ Closing the door once, as at the switch, shows the public entries with their rea
 
 ```sh
 python3 ops/test_send_animus_report.py     # the program, offline
-python3 ops/check-report-events.py         # its count in a real Authentik database (Docker)
+python3 ops/check-report-events.py         # its count, and the guide's commands, in a real Authentik (Docker)
 python3 ../ct-mgmt/gatus/check_animus.py   # every alarm in the real Gatus (Docker, PyYAML)
 ```

@@ -14,6 +14,13 @@ import lifecycle
 STACK = Path('/opt/stacks/ct-animus')
 CONTROL = Path('/etc/animus-control/recovery.env')
 HOLD = Path('/var/lib/animus-backup/capture-hold.json')
+# After a power cut everything in the house starts at once. The databases' health check
+# gives up after 180 s and the login's after 390 s; an earlier end here would write
+# stop-intent for a start that was only slow. TimeoutStartSec of animus-stack.service
+# must stay above both limits and the cleaning up together.
+DATABASES_WAIT = 180
+DATABASES_LIMIT = 200
+OWNERS_LIMIT = 420
 
 
 def launch(arguments, *, stack=STACK, control=CONTROL, hold=HOLD):
@@ -61,13 +68,13 @@ def locked_launch(arguments, *, stack, control, hold):
     return compose(arguments, stack)
 
 
-def compose(arguments, stack, *, quiet=False):
+def compose(arguments, stack, *, quiet=False, limit=120):
     environment = {key: os.environ[key] for key in ('PATH', 'HOME', 'LANG', 'TMPDIR') if key in os.environ}
     environment['COMPOSE_DISABLE_ENV_FILE'] = '1'
     result = subprocess.run(['docker', 'compose', '--project-directory', str(stack), '--env-file', str(stack / '.env'),
                              '-f', str(stack / 'docker-compose.yml'), *arguments], env=environment,
                             stdout=subprocess.DEVNULL if quiet else None, stderr=subprocess.DEVNULL,
-                            timeout=120)
+                            timeout=limit)
     return result.returncode
 
 
@@ -81,8 +88,8 @@ def boot(stack, control, hold, *, resume=False):
         generation = external_control(control)
         need(not lifecycle.held(lifecycle.STARTUP_HOLD), 'independent startup hold')
         need(resume or not lifecycle.held(lifecycle.STOP_INTENT), 'durable stop requested')
-        need(compose(['up', '-d', '--wait', '--wait-timeout', '90', 'app-postgres', 'auth-postgres'], stack,
-                     quiet=True) == 0, 'database startup failed')
+        need(compose(['up', '-d', '--wait', '--wait-timeout', str(DATABASES_WAIT), 'app-postgres', 'auth-postgres'],
+                     stack, quiet=True, limit=DATABASES_LIMIT) == 0, 'database startup failed')
         items = lifecycle.inventory()
         query = lambda generation: lifecycle.database_status(items, generation)
         lifecycle.gate(control, query, expected_generation=generation, allow_stop_intent=resume)
@@ -96,7 +103,7 @@ def boot(stack, control, hold, *, resume=False):
             return 0
         starting = True
         need(compose(['--profile', 'commissioning', 'up', '-d', '--force-recreate', *lifecycle.WRITERS], stack,
-                     quiet=True) == 0,
+                     quiet=True, limit=OWNERS_LIMIT) == 0,
              'response owner startup failed')
         items = lifecycle.inventory()
         lifecycle.snapshot(items)
