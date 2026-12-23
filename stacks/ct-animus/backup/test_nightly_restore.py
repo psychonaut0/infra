@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import sys
 import tempfile
@@ -59,7 +60,7 @@ class RestoreTests(unittest.TestCase):
         self.grant('d', 4, ['a:all'])
         self.token = self.control / 'operations/owner.token'
         self.token.write_text('made-up')
-        self.calls, self.refuse = [], {}
+        self.calls, self.refuse, self.loaded = [], {}, 'first'
         for name, value in (('CONTROL', self.control), ('USER', os.getuid()), ('server', self.server)):
             self.enterContext(patch.object(restore, name, value))
         self.enterContext(patch.object(restore.os, 'geteuid', return_value=0))
@@ -90,7 +91,7 @@ class RestoreTests(unittest.TestCase):
             if found not in self.dates:
                 raise restore.Refused(command, restore.NOT_DONE)
             return {'committed_at': self.dates[found]}
-        return {'state': 'closed', 'revision': 3} if command == 'recovery-prepare' else {'state': 'open', 'revision': 4}
+        return {'state': 'closed', 'revision': 3, 'committed_at': self.loaded} if command == 'recovery-prepare' else {'state': 'open', 'revision': 4}
 
     def prepare(self):
         return run(restore, 'prepare', '--copy', self.copy, '--old-machine', 'switched off')
@@ -123,6 +124,23 @@ class RestoreTests(unittest.TestCase):
         self.assertEqual(run(restore, 'open')[0], 0)
         self.assertEqual(run(restore, 'open')[0], 0)
         self.assertIn('Nothing changed', self.prepare()[1])
+
+    def test_dumps_loaded_again_have_to_be_opened_again(self):
+        self.prepare(), run(restore, 'open')
+        self.loaded = 'again'
+        self.assertIn('PREPARED', self.prepare()[1])
+        self.assertEqual(self.here('prepare.receipt.json')['committed_at'], 'again')
+        self.assertEqual(run(restore, 'rights', '--owner-token', self.token)[0], 1)
+        self.assertEqual(run(restore, 'open')[0], 0)
+        self.assertIn('Nothing changed', self.prepare()[1])
+
+    def test_a_second_restore_still_knows_the_apps_by_name(self):
+        self.prepare(), run(restore, 'open')
+        shutil.rmtree(self.old / 'operations')
+        shutil.copytree(self.control, self.old, dirs_exist_ok=True)  # the copy of the night after
+        self.number(self.control, OTHER)
+        self.assertEqual((self.prepare()[0], run(restore, 'open')[0]), (0, 0))
+        self.assertIn('Give back to Alkion?', run(restore, 'rights', '--owner-token', self.token)[1])
 
     def test_a_wrong_order_or_number_is_one_sentence_and_nothing_is_done(self):
         cases = ((('open',), None, 'has not finished'), (('rights', '--owner-token', self.token), None, 'has not finished'),
@@ -267,14 +285,19 @@ class OwnerTokenTests(unittest.TestCase):
         self.assertEqual(self.file.read_text(), 'earlier')
 
     def test_end_revokes_and_deletes_also_without_the_login(self):
-        self.file.write_text('secret-token\n')
+        self.file.write_text('a.b.secret-token\n')
         self.assertEqual(run(owner, 'end', self.file)[0], 0)
-        self.assertEqual((Login.asked[0][0], Login.asked[0][2]['token'], self.file.exists()), ('/application/o/revoke/', 'secret-token', False))
-        self.file.write_text('secret-token\n')
+        self.assertEqual((Login.asked[0][0], Login.asked[0][2]['token'], self.file.exists()), ('/application/o/revoke/', 'a.b.secret-token', False))
+        self.file.write_text('a.b.secret-token\n')
         with patch.object(owner, 'LOGIN_PORT', self.port):
             code, shown = run(owner, 'end', self.file)
         self.assertEqual((code, self.file.exists()), (1, False))
         self.assertNotIn('secret-token', shown)
+
+    def test_end_leaves_a_file_without_a_token_alone(self):
+        self.file.write_text('something else\n')
+        self.assertEqual(run(owner, 'end', self.file)[0], 1)
+        self.assertEqual((Login.asked, self.file.read_text()), ([], 'something else\n'))
 
 
 if __name__ == '__main__':

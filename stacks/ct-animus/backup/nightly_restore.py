@@ -28,7 +28,8 @@ NOT_DONE = 'operation_recovery_required'
 NOT_ALLOWED = 'identity or grant does not authorize this operation'
 HINTS = {
     'recovery_unavailable': 'Are both databases healthy, and is the dump loaded (step 4)?',
-    'operation_id_reuse': "The database doesn't have the copy's old recovery number. Are the dumps and the settings from the same night?",
+    'operation_id_reuse': "The database doesn't have the copy's old recovery number. Are the dumps and the settings from the same night? "
+                          'If step 3 was done again after step 5, put the first new number back (step 3 says how).',
     'reauthentication_required': 'Sign in anew: these commands take a sign-in only for five minutes after the code.',
     'invalid OAuth access token': 'The token has run out, or is not from a sign-in at home. Get a new one.',
     'identity provider unavailable': "The login doesn't answer. Is the stack started (step 6)?",
@@ -154,6 +155,8 @@ def prepare(copy, old_machine):
     put_json(declared, {'operation_id': record['preparation_operation_id'], **common, 'record_sha256': sha(path)})
     # The rights that were given on this server, for step 8, and the names of the apps.
     earlier, names = make_folder(here / 'earlier'), {}
+    for file in control.rglob('app-names.json'):  # of an earlier restore
+        names.update(readable(file) or {})
     for file in sorted(control.rglob('*.operation.json')):
         document = readable(file) or {}
         if file.name.startswith('grant-app') and isinstance(document.get('intent'), dict):
@@ -163,9 +166,13 @@ def prepare(copy, old_machine):
             names[payload['app_id']] = payload['app']['name']
     put_json(here / 'app-names.json', names)
     operation = seal('recovery-prepare', here / 'recovery-prepare.operation.json', '--generation', new, '--input', inside(declared))
-    receipt = put_json(here / 'prepare.receipt.json', server(
-        'recovery-prepare', '--generation', new, '--operation-file', inside(operation), '--record', inside(path),
-        '--backup-manifest', inside(manifest)))
+    receipt = server('recovery-prepare', '--generation', new, '--operation-file', inside(operation), '--record', inside(path),
+                     '--backup-manifest', inside(manifest))
+    kept = here / 'prepare.receipt.json'
+    if readable(kept) not in (None, receipt):  # the dumps were loaded again: the database is closed anew
+        (here / 'open.receipt.json').unlink(missing_ok=True)
+        kept.unlink()
+    put_json(kept, receipt)
     if readable(here / 'open.receipt.json'):
         print('This was done before, and `open` too. Nothing changed. Next: step 8.')
         return

@@ -158,6 +158,8 @@ def end(path):
             token = stream.read(1 << 15).strip()
     except OSError:
         raise Stop(f'{path} is not there.') from None
+    if token and len(token.split('.')) != 3:
+        raise Stop(f'{path} holds no token. It was left alone.')
     try:
         status, _ = ask('/application/o/revoke/', {'token': token, 'token_type_hint': 'access_token', 'client_id': CLIENT})
     except Stop:
