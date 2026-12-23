@@ -1,0 +1,22 @@
+[Unit]
+Description=Animus door to the internet: firewall rule, gate and tunnel
+Requires=docker.service
+# After the guarded stack, not bound to it: without the server the gate only
+# answers with an error, and it finds the server again by itself.
+After=docker.service animus-ingress-guard.service animus-stack.service
+# Without internet the tunnel program ends at once. Keep trying for ever.
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+# Loads the rule, then starts both containers, then watches all three. If one is
+# gone it ends, and everything is taken down and tried again.
+ExecStart=/usr/local/lib/animus-door/door.py run
+ExecStopPost=/usr/local/lib/animus-door/door.py stop
+Restart=on-failure
+RestartSec=20
+TimeoutStartSec=180
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target docker.service
