@@ -144,6 +144,15 @@ def public_domain(address, name, path):
     return match[1]
 
 
+def sent_policy(path=ROOT / "blueprints" / "alkion-lan.yaml"):
+    """The label the login writes into hub_authentication_policy, read from its setup."""
+    text = path.read_text()
+    labels = set(re.findall(r'(?:"policy": |state\["policy"\] [!=]= |args\.get\("hub_policy_id"\) != )"([^"]*)"', text))
+    require('"hub_authentication_policy": proof["policy"]' in text and len(labels) == 1,
+            "the login's setup doesn't show the one policy label it sends")
+    return labels.pop()
+
+
 def validate_address(services, values, server, commands, server_policy, commands_policy):
     """The server lives at the old address or at the new one; nothing in between."""
     old = "http://" + values["LOGIN_FQDN"]
@@ -177,7 +186,8 @@ def validate_address(services, values, server, commands, server_policy, commands
         require((services[name]["environment"].get("ANIMUS_ACCOUNT_RETURN_ADDRESS") or None) == callback,
                 "both login containers need the configured return address")
     # Same person, same proof. Whether the proof is good is a private gate elsewhere.
-    for policy, provider in ((server_policy, server), (commands_policy, commands)):
+    for setting, policy, provider in (("STRONG_AUTH_POLICY_FILE", server_policy, server),
+                                      ("COMMANDS_STRONG_AUTH_POLICY_FILE", commands_policy, commands)):
         require(set(policy) == {"version", "policy_id", "issuer", "client_id", "authentication_not_before", "qualification_sha256"}
                 and policy["version"] == 1, "strong policy has the wrong fields")
         require(policy["issuer"] == provider["issuer"] and policy["client_id"] == provider["client_id"],
@@ -187,6 +197,9 @@ def validate_address(services, values, server, commands, server_policy, commands
         valid_start(policy["authentication_not_before"])
         require((PLACEHOLDER_POLICY in policy["policy_id"]) == (public is None),
                 "the placeholder policy belongs to the old address, the real one to the new")
+        # A typing error would start, and then nobody gets into the account pages.
+        require(public is None or policy["policy_id"] == sent_policy(),
+                setting + ": policy_id is not the label that the login's setup sends")
     require(all(server_policy[key] == commands_policy[key]
                 for key in ("policy_id", "authentication_not_before", "qualification_sha256")),
             "server and commands must carry the same strong policy")
@@ -401,7 +414,7 @@ def self_test():
             return json.loads(text)
         old_trust, new_trust = example("oidc-trust.commands.json.example"), example("oidc-trust.json.example")
         old_issuer, new_issuer = (trust["providers"][0]["issuer"] for trust in (old_trust, new_trust))
-        def strong(issuer, policy_id="synthetic-real-v1"):
+        def strong(issuer, policy_id=sent_policy()):
             return {"version": 1, "policy_id": policy_id, "issuer": issuer, "client_id": "alkion-lan",
                     "authentication_not_before": "2026-12-23T10:00:00Z", "qualification_sha256": "9" * 64}
         placeholder = strong(old_issuer, "synthetic-never-emitted-v1")
@@ -758,6 +771,8 @@ def address_self_test(values, write, put, *, validate_now, files, old_trust, new
                        ("qualification_sha256", ("9" * 63, "9" * 65, "A" * 64, "9" * 63 + "g", "9" * 64 + "\n", 9)), ("version", ("1", True, 1.0, None))):
         for value in wrong:
             fault(after, server_policy={**real_new, key: value}, commands_policy={**real_old, key: value})
+    for wrong in ("-never-emitted", "never-emitted\n"):
+        fault(before, server_policy={**placeholder, "policy_id": wrong}, commands_policy={**placeholder, "policy_id": wrong})
     twice = json.dumps(real_new).replace('{"version": 1', '{"version": 1, "version": 1')
     fault(after, server_policy=twice)
     fault(after, server_policy=real_old)
@@ -770,6 +785,15 @@ def address_self_test(values, write, put, *, validate_now, files, old_trust, new
         except (ValueError, KeyError, TypeError, AttributeError):
             continue
         raise ValueError(f"half-way state {number} unexpectedly accepted")
+    # A label the login never sends, the same in both files: refused by name, without the value.
+    for wrong in ("synthetic-real-v1", real_new["policy_id"][:-1], real_new["policy_id"] + "0", real_new["policy_id"].upper()):
+        state(public, new, old, {**real_new, "policy_id": wrong}, {**real_old, "policy_id": wrong})
+        try:
+            validate_now()
+        except Refused as reason:
+            require(str(reason) == "STRONG_AUTH_POLICY_FILE: policy_id is not the label that the login's setup sends", "wrong refusal of a policy label")
+            continue
+        raise ValueError("a policy label that the login never sends was accepted")
     # And settings that Compose could get wrong on its own.
     config = accepted(*after)
     documents = (new, old, real_new, real_old)
