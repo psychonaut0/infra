@@ -929,7 +929,7 @@ neither they nor the drift check changed since.
   login event (which stays), and says whether the owner, signed in just before, has one. Its receipt was
   made again afterwards **on the same instance** with the corrected step, after a fresh sign-in
   equal to receipt 120; the other 190 are those of the run. With it, `check-receipts.py`
-  says 191 of 191 as expected, exit 0. `LC_ALL=C sha256sum *.json | sha256sum` over them:
+  says 191 of 191 as expected, exit 0. `(export LC_ALL=C; sha256sum *.json | sha256sum)` over them:
   `f7a94ff0d7f9f3e712ba8f8dd618ad12327c0a9cbd262256517aa2f7c19f7350`.
 - The corrected step fails when it should (tried in transactions that were rolled back, and
   with a copy of the step): a session of an account of the list, a login event alone, no session
@@ -939,7 +939,7 @@ neither they nor the drift check changed since.
   than 30 minutes from its first sign-in; a slower run fails, it does not pass wrongly.
 
 The evidence hash (`qualification_sha256` of the strong policy in the server's private settings)
-is the output of this command in this folder, at the commit that recorded this run; the
+is the output of this command in this folder, at the commit the server is set up from; the
 receipts count through their checksums above:
 
 ```sh
