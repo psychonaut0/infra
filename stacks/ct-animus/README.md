@@ -538,15 +538,21 @@ Cloudflare -> tunnel (cloudflared) -> gate (Caddy) -> api, or auth-server as aut
 /usr/local/lib/animus-door/door.py status   # one line; exit code 0 open, 3 closed, 1 neither
 ```
 
-`close` needs neither Cloudflare nor working settings. It removes both containers and
-says CLOSED only after it has looked. The rule stays loaded; without the containers it
-does nothing. The other public services aren't touched.
+`close` needs neither Cloudflare nor working settings, and goes on when a step fails or
+hangs. First the firewall blocks the tunnel program completely, which works without
+Docker and cuts existing connections. Then the unit goes off and both containers are
+removed. It says CLOSED only after it has looked; otherwise NOT CONFIRMED CLOSED with
+the reason and exit code 1, and then run it again when the reason is gone. In the worst
+case this takes about four minutes. The block stays until `open` or a restart, and while
+it is there the unit starts nothing. The other public services aren't touched.
 
 `open` checks the settings, then starts `animus-door.service`: first the rule, then the
 containers. An open door takes changed settings along. The unit looks at rule and
 containers every ten seconds. If one is missing it takes everything down and tries again
-after twenty seconds, for example while there is no internet. Never start the project
-with Compose by hand: the rule would be missing.
+after twenty seconds, for example while there is no internet; a missing rule it loads
+again at once. The same after a failed first start: `open` then says what is wrong, and
+the unit keeps trying until `close`. Never start the project with Compose by hand: the
+rule would be missing.
 
 ### Private files
 
@@ -554,7 +560,7 @@ All in `secrets/`, which the nightly copy takes completely.
 
 | File | What | Owner, mode |
 | --- | --- | --- |
-| `gate.env` | domain, two private ranges, public name server (`gate/gate.env.example`) | `root`, 0600 |
+| `gate.env` | domain, two private ranges outside the home network's, public name server (`gate/gate.env.example`) | `root`, 0600 |
 | `tunnel-credentials.json` | the tunnel's credentials file from Cloudflare | `65532:65532`, 0600 |
 | `oidc-trust.json`, `strong-auth-policy.json` | the server's provider and policy | `65532:65532`, 0600 |
 | `oidc-trust.commands.json`, `strong-auth-policy.commands.json` | the operator commands' provider and policy, always the old address | `65532:65532`, 0600 |

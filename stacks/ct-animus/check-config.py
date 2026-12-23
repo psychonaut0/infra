@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Secret-safe Compose/identity policy validation; never starts containers."""
 import argparse
+import datetime
 import ipaddress
 import json
 import os
@@ -96,8 +97,30 @@ def validate_private_mounts(services, values, synthetic=False):
     return paths
 
 
+def read_strict(path):
+    """Like the server: small, and no name twice."""
+    def once(pairs):
+        require(len({key for key, _ in pairs}) == len(pairs), "a name appears twice in a private JSON file")
+        return dict(pairs)
+    require(path.stat().st_size <= 16 << 10, "a private JSON file is too big")
+    document = json.loads(path.read_text(), object_pairs_hook=once)
+    require(isinstance(document, dict) and type(document.get("version")) is int, "a private JSON file needs version 1")
+    return document
+
+
+def valid_start(value):
+    """The server's RFC 3339 with a real date, after 1970."""
+    require(re.fullmatch(r"\d{4}-\d\d-\d\dT([01]\d|2[0-3]):[0-5]\d:[0-5]\d(\.\d{1,9})?(Z|[+-]([01]\d|2[0-3]):[0-5]\d)", value),
+            "strong policy has a malformed start")
+    try:
+        start = datetime.datetime.fromisoformat(re.sub(r"\.\d+", "", value))
+    except ValueError:
+        raise Refused("strong policy has a malformed start") from None
+    require(start > datetime.datetime.fromtimestamp(0, datetime.timezone.utc), "strong policy has a malformed start")
+
+
 def read_provider(path):
-    registry = json.loads(path.read_text())
+    registry = read_strict(path)
     require(set(registry) == {"version", "providers"} and registry["version"] == 1 and len(registry["providers"]) == 1,
             "exactly one deliberately qualified provider required")
     provider = registry["providers"][0]
@@ -159,9 +182,9 @@ def validate_address(services, values, server, commands, server_policy, commands
                 and policy["version"] == 1, "strong policy has the wrong fields")
         require(policy["issuer"] == provider["issuer"] and policy["client_id"] == provider["client_id"],
                 "a strong policy must name the provider of its own registry")
-        require(re.fullmatch(r"[0-9a-f]{64}", policy["qualification_sha256"])
-                and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", policy["authentication_not_before"]),
-                "strong policy has a malformed start or evidence")
+        require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}", policy["policy_id"]), "strong policy has a malformed ID")
+        require(re.fullmatch(r"[0-9a-f]{64}", policy["qualification_sha256"]), "strong policy has a malformed evidence hash")
+        valid_start(policy["authentication_not_before"])
         require((PLACEHOLDER_POLICY in policy["policy_id"]) == (public is None),
                 "the placeholder policy belongs to the old address, the real one to the new")
     require(all(server_policy[key] == commands_policy[key]
@@ -344,8 +367,7 @@ def validate(env_path, synthetic=False, inspect_image=False, recovery_path=CONTR
             "animus_admin:" in services["migrate"]["environment"]["HUB_DATABASE_URL"],
             "migration and runtime database roles must differ")
     validate_address(services, values, read_provider(paths["OIDC_TRUST_FILE"]), read_provider(paths["COMMANDS_OIDC_TRUST_FILE"]),
-                     json.loads(paths["STRONG_AUTH_POLICY_FILE"].read_text()),
-                     json.loads(paths["COMMANDS_STRONG_AUTH_POLICY_FILE"].read_text()))
+                     read_strict(paths["STRONG_AUTH_POLICY_FILE"]), read_strict(paths["COMMANDS_STRONG_AUTH_POLICY_FILE"]))
     if inspect_image:
         inspect_images(values, clean_env)
     print("PASS: secret-safe Compose; server at the "
@@ -668,6 +690,8 @@ def address_self_test(values, write, put, *, validate_now, files, old_trust, new
             and "HUB_PUBLIC_ORIGIN" not in composed["migrate"]["environment"]
             and all(composed[name]["environment"]["HUB_OIDC_PRIVATE_HTTP_ORIGIN"] == "http://auth.lan" for name in PROVIDER_CLIENTS),
             "the API must speak for the new address and the commands for the old one")
+    for start in ("2026-12-23T10:00:00.5Z", "2026-12-23T11:00:00+01:00"):  # The server reads these too.
+        accepted(public, new, old, {**real_new, "authentication_not_before": start}, {**real_old, "authentication_not_before": start})
     faults = []
     def fault(base, **changes):
         names = ("settings", "server", "commands", "server_policy", "commands_policy")
@@ -726,6 +750,16 @@ def address_self_test(values, write, put, *, validate_now, files, old_trust, new
         fault(after, server_policy={**real_new, key: value})
         fault(after, commands_policy={**real_old, key: value})
         fault(before, commands_policy={**placeholder, key: value})
+    # What the server refuses, wrong in both files so that they still agree.
+    for key, wrong in (("policy_id", ("", "-real", ".real", "re al", "real\n", "r\u00e9al", "a/b", "x" * 129, 5)),
+                       ("authentication_not_before", ("", "2026-12-23", "2026-12-23T10:00:00", "2026-12-23 10:00:00Z", "2026-12-23T10:00:00z", "2026-02-30T10:00:00Z",
+                                                      "2026-13-01T10:00:00Z", "2026-12-23T24:00:00Z", "2026-12-23T10:60:00Z", "2026-12-23T10:00:60Z", "2026-12-23T10:00:00+0100",
+                                                      "1970-01-01T00:00:00Z", "1969-12-31T23:59:59Z", "0001-01-01T00:00:00Z", "2026-12-23T10:00:00Z\n", 1798000000)),
+                       ("qualification_sha256", ("9" * 63, "9" * 65, "A" * 64, "9" * 63 + "g", "9" * 64 + "\n", 9)), ("version", ("1", True, 1.0, None))):
+        for value in wrong:
+            fault(after, server_policy={**real_new, key: value}, commands_policy={**real_old, key: value})
+    twice = json.dumps(real_new).replace('{"version": 1', '{"version": 1, "version": 1')
+    fault(after, server_policy=twice)
     fault(after, server_policy=real_old)
     fault(after, commands_policy=real_new)
     fault(after, server_policy="not JSON")

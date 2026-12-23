@@ -61,6 +61,13 @@ def reach(t):
 with ThreadPoolExecutor(96) as pool: print(json.dumps(list(pool.map(reach, json.load(sys.stdin)))))
 '''
 
+TALK = r'''
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(1); s.connect((sys.argv[1], 7844))
+for line in sys.stdin:
+    try: s.send(b"x"); s.recv(9); print("answered", flush=True)
+    except OSError: print("silent", flush=True)
+'''
 
 def run(*args, check=True, **kwargs):
     result = subprocess.run(args, capture_output=True, text=True, **kwargs)
@@ -187,6 +194,28 @@ def main():
             check(guard('apply') and door.live_rule() == table, 'loading the guard changed the rule')
             check(door.load_rule(VALUES) == table and guard('verify'), 'loading the rule again changed it or the guard')
             holds('after everything was loaded again')
+            # close: also a connection that exists goes silent, in both directions.
+            old = subprocess.Popen([*tunnel[1], sys.executable, '-c', TALK, CLOUDFLARE], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            children.append(old)
+            def talk():
+                old.stdin.write('x\n')
+                old.stdin.flush()
+                return old.stdout.readline().strip()
+            check(talk() == 'answered', 'no connection before closing')
+            check(door.is_shut(door.shut_rule()) and guard('verify'), 'closing failed or changed the guard')
+            check(talk() == 'silent', 'an existing connection survives closing')
+            after = reach(allowed + blocked)
+            left = [t for t, ok in after.items() if ok and t != ('10.99.1.2', 8080, 'tcp')]
+            check(not left, f'after closing still reachable: {left[:6]}')
+            run('ping', '-c', '1', '-W', '1', '10.99.2.2', check=False)
+            check('packets 0 ' not in run('nft', 'list', 'chain', 'inet', door.TABLE, 'shut_to').stdout, 'something still goes to the tunnel program after closing')
+            try:
+                door.load_rule(VALUES)
+                check(False, 'a closed door was opened by the unit')
+            except door.Refused:
+                pass
+            check(door.replace_table(door.rule(VALUES)) == table, 'opening again gives another rule')
+            holds('opened again')
             # A rule the kernel refuses must leave the old one in place.
             try:
                 door.load_rule({**VALUES, 'PUBLIC_DNS_IPV4': 'nonsense'})
@@ -205,7 +234,8 @@ def main():
             run('nft', 'flush', 'ruleset')
             check(door.live_rule() is None, 'a removed rule was not seen')
         print(f'PASS: {len(allowed)} ways open, {len(blocked)} blocked (home, this machine, containers, other internet, IPv6); '
-              'next to the guard, across new Docker tables, unchanged by a refused one, any change seen')
+              'next to the guard, across new Docker tables, unchanged by a refused one, any change seen; '
+              'closing cuts existing connections too')
         print('LIMIT: simulated Docker; the real container, its real bridges and systemd are checked on the machine')
     finally:
         for child in reversed(children):

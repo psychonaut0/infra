@@ -36,6 +36,9 @@ class Refused(Exception):
     """A reason in plain words. It never holds a setting's value."""
 
 
+ERRORS = (Refused, OSError, ValueError, subprocess.SubprocessError)
+
+
 def need(ok, reason):
     if not ok:
         raise Refused(reason)
@@ -149,24 +152,50 @@ def live_rule():
     return [clean(item) for item in json.loads(result.stdout)['nftables'] if 'metainfo' not in item]
 
 
-def load_rule(values):
-    # One transaction: the old table goes only if the new one is accepted.
-    old = f'delete table inet {TABLE}\n' if live_rule() is not None else ''
-    command(['nft', '-f', '-'], input=old + rule(values))
+def replace_table(text):
+    # One transaction: the old table, if there is one, goes only if the new one
+    # is accepted.
+    command(['nft', '-f', '-'], input=f'add table inet {TABLE}\ndelete table inet {TABLE}\n' + text, timeout=20)
     table = live_rule()
     need(table, 'the firewall rule is not in place')
     return table
+
+
+def load_rule(values):
+    need(not is_shut(live_rule()), 'the door was closed by hand; door.py open opens it')
+    return replace_table(rule(values))
+
+
+def shut_rule():
+    """In place of the rule: nothing goes to or from the tunnel program any more.
+    Needs no settings and no Docker, and also cuts connections that exist. While
+    it is there, run() starts nothing; only open_door() takes it away."""
+    return replace_table(f'''table inet {TABLE} {{
+  chain shut_from {{
+    type filter hook prerouting priority -160; policy accept;
+    iifname {{ "br-animus-out", "br-animus-door" }} counter drop
+  }}
+  chain shut_to {{
+    type filter hook postrouting priority -160; policy accept;
+    oifname {{ "br-animus-out", "br-animus-door" }} counter drop
+  }}
+}}
+''')
+
+
+def is_shut(table):
+    return any(item.get('chain', {}).get('name') == 'shut_from' for item in table or [])
 
 
 # --- the containers ----------------------------------------------------------
 
 def containers():
     ids = command(['docker', 'ps', '-aq', '--no-trunc', '--filter',
-                   f'label=com.docker.compose.project={PROJECT}']).stdout.split()
+                   f'label=com.docker.compose.project={PROJECT}'], timeout=20).stdout.split()
     if not ids:
         return {}
     # One of them may vanish in between; what is left still counts.
-    found = json.loads(command(['docker', 'inspect', *ids], check=False).stdout or '[]')
+    found = json.loads(command(['docker', 'inspect', *ids], check=False, timeout=20).stdout or '[]')
     return {item['Id']: item for item in found}
 
 
@@ -192,8 +221,11 @@ def stop():
     be started by accident."""
     ids = list(containers())
     if ids:
-        command(['docker', 'stop', '--time', '5', *ids], check=False)
-        command(['docker', 'rm', '--force', *ids], check=False)
+        try:
+            command(['docker', 'stop', '--time', '5', *ids], check=False, timeout=20)
+        except subprocess.TimeoutExpired:
+            pass  # Removing by force comes next.
+        command(['docker', 'rm', '--force', *ids], check=False, timeout=30)
     need(not containers(), 'the containers are still there')
 
 
@@ -250,7 +282,9 @@ def run():
     time.sleep(3)  # A program that can't start is gone by now.
     announced = False
     while True:
-        need(live_rule() == table, 'the firewall rule was changed or removed')
+        if live_rule() != table:
+            load_rule(values)  # At once; taking everything down takes seconds.
+            raise Refused('the firewall rule was changed or removed')
         reason = wrong_containers()
         need(reason is None, reason)
         if not announced:
@@ -263,7 +297,7 @@ def run():
 # --- what the owner does -----------------------------------------------------
 
 def unit(question):
-    return command(['systemctl', question, UNIT], check=False).stdout.strip()
+    return command(['systemctl', question, UNIT], check=False, timeout=20).stdout.strip()
 
 
 def status():
@@ -278,7 +312,9 @@ def status():
         if not enabled:
             return 3, 'CLOSED. It stays closed after a restart.'
         return 1, 'CLOSED at the moment, but not for good: the unit is on and keeps trying.'
-    reason = ('the firewall rule is missing' if live_rule() is None else None) or wrong_containers()
+    table = live_rule()
+    reason = ('the firewall rule is missing' if table is None else 'the firewall blocks everything' if is_shut(table) else None) \
+        or wrong_containers()
     if reason or not active:
         return 1, f'WRONG: {reason or "the containers run without the unit"}. Close the door.'
     if not connected():
@@ -288,26 +324,91 @@ def status():
 
 
 def open_door():
-    settings()
+    values = settings()
+    if is_shut(live_rule()):
+        replace_table(rule(values))
     command(['systemctl', 'enable', UNIT])
-    # restart, not start: an open door takes changed settings along.
-    command(['systemctl', 'restart', UNIT], timeout=240)
+    try:
+        # restart, not start: an open door takes changed settings along.
+        command(['systemctl', 'restart', UNIT], check=False, timeout=240)
+    except subprocess.TimeoutExpired:
+        pass
+    # A failed first start isn't the end: the unit is on and tries again.
     for _ in range(30):  # The first connection takes some seconds.
         code, line = status()
         if code == 0:
             break
         time.sleep(2)
     print(line)
+    if code != 0:
+        print('The unit is on and keeps trying. To stop it: door.py close')
     return code
 
 
+def reason_of(error):
+    return str(error) if isinstance(error, Refused) else type(error).__name__
+
+
+def left_processes():
+    """Gate or tunnel programs of any container, found without Docker."""
+    names = set()
+    for file in Path('/proc').glob('[0-9]*/comm'):
+        try:
+            names.add(file.read_text().strip())
+        except OSError:
+            pass  # Gone in the meantime.
+    return names & {'caddy', 'cloudflared'}
+
+
+def not_closed():
+    """Everything that speaks against "closed, also after a restart"."""
+    reasons = []
+
+    def ask(question, good, text):
+        try:
+            state = unit(question)
+        except (OSError, subprocess.SubprocessError) as error:
+            state = reason_of(error)
+        if state not in good:
+            reasons.append(f'{text} ({state or "no answer"})')
+    ask('is-enabled', ('disabled', 'masked', 'not-found'), 'the unit may start after a restart')
+    ask('is-active', ('inactive', 'failed', 'unknown'), 'the unit may still run')
+    try:
+        if containers():
+            reasons.append('a container is still there')
+    except ERRORS as error:
+        left = left_processes()
+        reasons.append(f'Docker does not answer ({reason_of(error)}), and '
+                       + (f'still running: {", ".join(sorted(left))}' if left else 'no gate or tunnel program was seen running'))
+    return reasons
+
+
 def close_door():
-    # Every step on its own: a broken unit must not keep the containers alive.
-    command(['systemctl', 'disable', '--now', UNIT], check=False, timeout=120)
-    stop()
-    code, line = status()
-    print(line)
-    return 0 if code == 3 else 1
+    """Every step on its own: whatever fails or hangs, the next one is done."""
+    failed = []
+    for name, step in (('blocking the tunnel in the firewall', shut_rule),
+                       ('switching the unit off', lambda: command(['systemctl', 'disable', UNIT], timeout=30)),
+                       ('stopping the unit', lambda: command(['systemctl', 'stop', UNIT], timeout=90)),
+                       ('removing the containers', stop)):
+        try:
+            step()
+        except ERRORS as error:
+            failed.append(f'{name}: {reason_of(error)}')
+    try:
+        # Once more: the unit may have been in the middle of a start.
+        shut = is_shut(live_rule()) or is_shut(shut_rule())
+    except ERRORS:
+        shut = False
+    reasons = not_closed()
+    if reasons:
+        print('NOT CONFIRMED CLOSED: ' + '; '.join(reasons) + '.')
+        if shut:
+            print('But the firewall blocks the tunnel program completely, until the next restart.')
+    else:
+        print('CLOSED. It stays closed after a restart.')
+    for line in failed:
+        print(f'Failed on the way: {line}')
+    return 1 if reasons else 0
 
 
 def show_status():
@@ -335,7 +436,6 @@ if __name__ == '__main__':
         if os.geteuid() != 0:
             raise Refused('only root can do this')
         raise SystemExit(ACTIONS[chosen][0]())
-    except (Refused, OSError, ValueError, subprocess.SubprocessError) as error:
-        reason = error if isinstance(error, Refused) else type(error).__name__
-        print(f'REFUSED: {reason}', file=sys.stderr)
+    except ERRORS as error:
+        print(f'REFUSED: {reason_of(error)}', file=sys.stderr)
         raise SystemExit(1)

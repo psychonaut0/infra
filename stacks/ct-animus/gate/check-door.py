@@ -149,13 +149,15 @@ class Life(Base):
                 return real(arguments, **options)
             if arguments[1] in ('is-enabled', 'is-active'):
                 word = arguments[1][3:]
-                word = word if getattr(self, word) else 'no'
+                word = word if getattr(self, word) else {'enabled': 'disabled', 'active': 'inactive'}[word]
                 return subprocess.CompletedProcess(arguments, 0, word + '\n', '')
             self.calls.append(arguments[1:])
             if arguments[1] == 'enable':
                 self.enabled = True
             if arguments[1] == 'disable' and self.unit_works:
-                self.enabled = self.active = False
+                self.enabled = False
+            if arguments[1] == 'stop' and self.unit_works:
+                self.active = False
             return subprocess.CompletedProcess(arguments, 0 if self.unit_works else 1, '', '')
         door.command = command
         self.calls, self.unit_works = [], True
@@ -202,6 +204,8 @@ class Life(Base):
             return happens
         with self.assertRaisesRegex(self.door.Refused, 'rule was changed or removed'):
             self.run_until(and_then('nft', 'delete', 'table', 'inet', self.door.TABLE))
+        self.assertIn('"out"', json.dumps(self.table()), 'the rule is back before anything is taken down')
+        self.assertEqual(self.running(), ['gate', 'tunnel'])
         self.door.stop()
         self.assertEqual(self.door.containers(), {})
         with self.assertRaisesRegex(self.door.Refused, 'tunnel does not run'):
@@ -238,6 +242,97 @@ class Life(Base):
         with self.assertRaises(self.door.Refused):
             self.door.open_door()
         self.assertFalse(self.enabled, 'broken settings must not switch the unit on')
+        self.assertTrue(self.door.is_shut(self.table()))
+
+    def close(self):
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            code = self.door.close_door()
+        return code, said.getvalue()
+
+    def test_close_goes_through_whatever_hangs(self):
+        real, values = self.door.command, self.door.settings()
+        blocked = 'But the firewall blocks the tunnel program completely'
+        # What hangs, whether it counts as closed, and what is said about it.
+        cases = [(('nft', '-f'), 0, 'blocking the tunnel in the firewall: TimeoutExpired'),
+                 (('systemctl', 'disable'), 1, 'the unit may start after a restart (enabled)'),
+                 (('systemctl', 'stop'), 1, 'the unit may still run (active)'),
+                 (('systemctl', 'is-active'), 1, 'the unit may still run (TimeoutExpired)'),
+                 (('docker', 'stop'), 0, ''),
+                 (('docker', 'rm'), 1, 'a container is still there'),
+                 (('docker', 'ps'), 1, 'Docker does not answer (TimeoutExpired), and still running: ')]
+        for hangs, code, text in cases:
+            with self.subTest(hangs=hangs):
+                subprocess.run(['nft', 'flush', 'ruleset'], check=True)
+                self.door.load_rule(values)
+                self.door.start(values)
+                self.enabled = self.active = True
+                self.calls.clear()
+                def command(arguments, **options):
+                    if tuple(arguments[:2]) == hangs:
+                        raise subprocess.TimeoutExpired(arguments, 1)
+                    return real(arguments, **options)
+                with mock.patch.object(self.door, 'command', command):
+                    got, said = self.close()
+                self.assertEqual(got, code, said)
+                self.assertIn(text, said)
+                self.assertTrue(said.startswith('NOT CONFIRMED CLOSED: ' if code else 'CLOSED. It stays closed after a restart.\n'), said)
+                self.assertEqual([c[0] for c in self.calls], [c for c in ('disable', 'stop') if ('systemctl', c) != hangs])
+                self.assertEqual(self.door.is_shut(self.table()), hangs[0] != 'nft')
+                self.assertEqual(blocked in said, bool(code))
+                if hangs[0] != 'docker' or hangs[1] == 'stop':
+                    self.assertEqual(self.door.containers(), {})
+        # Several at once, and no systemctl at all.
+        def nothing(arguments, **options):
+            raise FileNotFoundError(arguments[0])
+        with mock.patch.object(self.door, 'command', nothing):
+            code, said = self.close()
+        self.assertEqual((code, said.count('Failed on the way'), blocked in said), (1, 4, False), said)
+
+    def test_close_without_docker(self):
+        values = self.door.settings()
+        self.door.load_rule(values)
+        self.door.start(values)
+        real = self.door.command
+        def command(arguments, **options):
+            if arguments[0] == 'docker':  # The real program, and nobody answers.
+                options['env'] = {**os.environ, 'DOCKER_HOST': f'unix://{self.root}/no-docker.sock'}
+            return real(arguments, **options)
+        with mock.patch.object(self.door, 'command', command):
+            code, said = self.close()
+            self.assertEqual(code, 1)
+            self.assertRegex(said, r'^NOT CONFIRMED CLOSED: Docker does not answer \(docker .* failed: .*still running: .*caddy')
+            self.assertTrue(self.door.is_shut(self.table()))
+            with mock.patch.object(self.door, 'left_processes', return_value=set()):
+                code, said = self.close()
+            self.assertEqual(code, 1)
+            self.assertIn('no gate or tunnel program was seen running', said)
+        self.assertEqual(self.running(), ['gate', 'tunnel'])
+        self.assertEqual(self.close()[0], 0)
+        self.assertEqual(self.door.containers(), {})
+
+    def test_a_closed_door_opens_only_by_hand(self):
+        self.assertEqual(self.close(), (0, 'CLOSED. It stays closed after a restart.\n'))
+        with mock.patch.object(self.door, 'start') as start, self.assertRaisesRegex(self.door.Refused, 'closed by hand'):
+            self.door.run()  # A start of the unit that was already under way.
+        start.assert_not_called()
+        self.assertTrue(self.door.is_shut(self.table()))
+        # The first start fails or hangs; the unit goes on trying.
+        real = self.door.command
+        for failure in (subprocess.CompletedProcess([], 1, '', 'Job failed'), subprocess.TimeoutExpired('systemctl', 1)):
+            self.close()
+            def command(arguments, check=True, **options):
+                if arguments[:2] == ['systemctl', 'restart']:
+                    if isinstance(failure, Exception):
+                        raise failure
+                    self.door.need(not check, 'failed')
+                    return failure
+                return real(arguments, check=check, **options)
+            with mock.patch.object(self.door, 'command', command), mock.patch.object(self.door, 'unit', return_value='activating'), \
+                    mock.patch.object(self.door.time, 'sleep'), contextlib.redirect_stdout(io.StringIO()) as said:
+                self.assertEqual(self.door.open_door(), 1)
+            self.assertRegex(said.getvalue(), r'^NOT OPEN YET: .*\nThe unit is on and keeps trying\. To stop it: door\.py close\n$')
+            self.assertTrue(self.enabled)
+            self.assertIn('"out"', json.dumps(self.table()), 'the normal rule is back')
 
     def test_nothing_starts_without_the_rule(self):
         real = self.door.command

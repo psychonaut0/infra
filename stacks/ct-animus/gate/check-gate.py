@@ -133,7 +133,7 @@ X-Forwarded-By;X-Forwarded;X-Forwarded-Client-Cert;X-Forwarded-User;x-FORWARDED-
 X_FORWARDED_HOST;X-Forwarded_Proto;X-Real-IP;X_Real_IP;True-Client-IP;Client-IP;X-Client-IP;X-Cluster-Client-IP;
 Cf-Pseudo-IPv4;Cf-Connecting-IPv6;CF_CONNECTING_IP;Fastly-Client-IP;Cf-Visitor;Cf-Ray;Cf-IPCountry;Cdn-Loop;Via;Proxy;
 Proxy-Authorization;X-Host;X-Url-Scheme;X-Scheme;Front-End-Https;Remote_User;X-Original-Anything;X-Rewrite-Anything;
-X_HTTP_Method_Override;X_Original_URL;HTTP_X_FORWARDED_PROTO'''.replace('\n', '').split(';')
+X_HTTP_Method_Override;X_Original_URL;X-Authentik-Remote-IP;X-Authentik-Outpost-Token;HTTP_X_FORWARDED_PROTO'''.replace('\n', '').split(';')
 REWRITING = '''X-HTTP-Method-Override X-HTTP-Method X-Method-Override X-Original-URL X-Original-URI X-Original-Host X-Original-Method
 X-Rewrite-URL X-Rewrite-URI X-Forwarded-Uri X-Forwarded-Method X-Forwarded-Prefix X-Forwarded-Path x-http-method-override'''.split()
 
@@ -404,7 +404,7 @@ def check_forged(stage, check):
         for name in [*FORBIDDEN, *(REWRITING if host == HUB else [])]:
             for times in (1, 2):
                 cases.append((host, method, address, end + [(name, 'forged.example')] * times))
-    cases = [(h, m, a, hs + [('X-Test', str(i)), ('Cookie', 'a=1'), ('Authorization', 'Bearer x')]) for i, (h, m, a, hs) in enumerate(cases)]
+    cases = [(h, m, a, hs + [('X-Test', str(i)), ('Cookie', 'a=1'), ('Authorization', 'Bearer x'), ('X-authentik-CSRF', 'token')]) for i, (h, m, a, hs) in enumerate(cases)]
     answers = stage.ask(cases)
     seen = {headers_of(e)['x-test'][0]: e for entries in stage.seen().values() for e in entries}
     for i, (case, raw) in enumerate(zip(cases, answers)):
@@ -414,7 +414,7 @@ def check_forged(stage, check):
             exact_forwarding(check, entry, case[0], text)
             got = headers_of(entry)
             check.that(b'forged.example' not in entry['head'], f'{text}: arrives')
-            check.that(got.get('cookie') == ['a=1'] and got.get('authorization') == ['Bearer x'], f'{text}: the visitor\'s own headers are gone')
+            check.that(got.get('cookie') == ['a=1'] and got.get('authorization') == ['Bearer x'] and got.get('x-authentik-csrf') == ['token'], f'{text}: the visitor\'s own headers are gone')
     failed = check.done(f'{len(FORBIDDEN)} forged headers, once and doubled, never arrive')
     cases = [(AUTH, m, a, end + [(name, '/if/admin/')] * times) for name in REWRITING for times in (1, 2)
              for m, a in (('GET', '/if/flow/animus-lan-normal/'), ('POST', '/application/o/token/'), ('GET', '/static/dist/x.js'))]
@@ -440,7 +440,6 @@ def check_tricks(stage, check):
             request(host, 'POST', address, [('Content-Length', '-1')], b'abcd'),
             request(host, 'POST', address, [('Content-Length', '+4')], b'abcd'),
             request(host, 'POST', address, [('Content-Length', '4, 4')], b'abcd'),
-            request(host, 'POST', address, [('TE', 'trailers')], b'abcd'),
         ]
         for value in ('Upgrade', 'upgrade, keep-alive', 'keep-alive, X-Forwarded-For', 'X-Forwarded-Proto', 'close, Cookie', 'Authorization', 'keep-alive,'):
             cases.append(request(host, 'POST', address, [('Connection', value)], b'abcd'))
@@ -454,6 +453,14 @@ def check_tricks(stage, check):
     for name, entries in seen.items():
         check.that(not entries, f'{len(entries)} reached {name}: {[(e["head"][:300], e["length"]) for e in entries[:3]]}')
     failed = check.done(f'{len(cases)} tricks with length, connection and protocol are refused')
+    # Firefox sends "TE: trailers" with every request over HTTP/2 and HTTP/3.
+    for host, method, address in ((HUB, 'GET', '/account'), (HUB, 'POST', push), (AUTH, 'GET', '/if/flow/animus-lan-normal/'), (AUTH, 'POST', token)):
+        for value in ('trailers', 'trailers, deflate;q=0.5'):
+            raw = stage.ask([(host, method, address, [('TE', value), ('Connection', 'close')], b'abcd' if method == 'POST' else b'')])[0]
+            entries = stage.seen()[service_of(host)]
+            if check.that(answer(raw)[0] == 200 and len(entries) == 1, f'{host}{address} with TE: {value}: {raw[:100]}'):
+                exact_forwarding(check, entries[0], host, f'{host}{address} with TE: {value}')
+    failed |= check.done('a request with TE arrives without it')
     # Two requests in one: each is looked at on its own.
     double = request(HUB, 'GET', '/healthz') + request(HUB, 'GET', '/v1/system/info') + request(AUTH, 'GET', '/if/admin/') + request(HUB, 'GET', '/healthz?last', [('Connection', 'close')])
     hidden = request(HUB, 'POST', push, [], inner) + request(HUB, 'GET', '/v1/system/info', [('Connection', 'close')])

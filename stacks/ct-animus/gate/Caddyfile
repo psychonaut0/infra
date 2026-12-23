@@ -113,6 +113,12 @@
 	request_header -Via
 	request_header -Cf-*
 	request_header -Cdn-Loop
+	# Firefox sends this one with every request. It speaks only for one hop.
+	request_header -Te
+	# An outpost of Authentik names the visitor's address with these two. The
+	# login page needs its other X-Authentik headers.
+	request_header -X-Authentik-Remote-Ip
+	request_header -X-Authentik-Outpost-Token
 }
 
 (to-service) {
@@ -157,7 +163,6 @@
 				header !Upgrade
 				header !Transfer-Encoding
 				header !Trailer
-				header !Te
 				expression `{http.request.header.Connection}.matches('^([Kk]eep-[Aa]live|[Cc]lose)?$')`
 			}
 		}
