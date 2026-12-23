@@ -160,9 +160,9 @@ def load_rule(values):
 
 # --- the containers ----------------------------------------------------------
 
-def containers(project=PROJECT):
+def containers():
     ids = command(['docker', 'ps', '-aq', '--no-trunc', '--filter',
-                   f'label=com.docker.compose.project={project}']).stdout.split()
+                   f'label=com.docker.compose.project={PROJECT}']).stdout.split()
     if not ids:
         return {}
     # One of them may vanish in between; what is left still counts.
@@ -170,11 +170,11 @@ def containers(project=PROJECT):
     return {item['Id']: item for item in found}
 
 
-def start(values, runtime=RUNTIME):
+def start(values):
     template = (HERE / 'tunnel.yml').read_text()
-    runtime.mkdir(mode=0o711, parents=True, exist_ok=True)
-    runtime.chmod(0o711)
-    file = runtime / 'tunnel.yml'
+    RUNTIME.mkdir(mode=0o711, parents=True, exist_ok=True)
+    RUNTIME.chmod(0o711)
+    file = RUNTIME / 'tunnel.yml'
     file.unlink(missing_ok=True)
     descriptor = os.open(file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o400)
     with os.fdopen(descriptor, 'w') as output:
@@ -187,14 +187,14 @@ def start(values, runtime=RUNTIME):
              'up', '-d', '--force-recreate', '--remove-orphans'], env=environment, timeout=150)
 
 
-def stop(project=PROJECT):
+def stop():
     """By label, so it also works with broken settings. Removed containers can't
     be started by accident."""
-    ids = list(containers(project))
+    ids = list(containers())
     if ids:
         command(['docker', 'stop', '--time', '5', *ids], check=False)
         command(['docker', 'rm', '--force', *ids], check=False)
-    need(not containers(project), 'the containers are still there')
+    need(not containers(), 'the containers are still there')
 
 
 def wrong_containers():
@@ -221,16 +221,13 @@ def wrong_bridges():
     return None
 
 
-def connections():
-    """How many connections to Cloudflare the tunnel program reports."""
-    ids = [i for i, item in containers().items()
-           if item['Config']['Labels'].get('com.docker.compose.service') == 'tunnel']
-    if not ids:
-        return 0
-    answer = command(['docker', 'exec', ids[0], 'cloudflared', 'tunnel', '--metrics', '127.0.0.1:20241', 'ready'],
-                     check=False, timeout=15)
-    found = re.search(r'"readyConnections":\s*(\d+)', answer.stdout + answer.stderr)
-    return int(found.group(1)) if found else (1 if answer.returncode == 0 else 0)
+def connected():
+    """Whether the tunnel program has a connection to Cloudflare."""
+    for identifier, item in containers().items():
+        if item['Config']['Labels'].get('com.docker.compose.service') == 'tunnel':
+            return command(['docker', 'exec', identifier, 'cloudflared', 'tunnel', '--metrics', '127.0.0.1:20241', 'ready'],
+                           check=False, timeout=15).returncode == 0
+    return False
 
 
 # --- what the unit does ------------------------------------------------------
@@ -281,11 +278,10 @@ def status():
     reason = ('the firewall rule is missing' if live_rule() is None else None) or wrong_containers()
     if reason or not active:
         return 1, f'WRONG: {reason or "the containers run without the unit"}. Close the door.'
-    count = connections()
-    if not count:
+    if not connected():
         return 1, 'OPEN here, but the tunnel program has no connection to Cloudflare.'
     after = 'It opens again after a restart.' if enabled else 'It will be closed after a restart.'
-    return 0, f'OPEN, {count} connections to Cloudflare. {after}'
+    return 0, f'OPEN, connected to Cloudflare. {after}'
 
 
 def open_door():
@@ -293,7 +289,7 @@ def open_door():
     command(['systemctl', 'enable', UNIT])
     # restart, not start: an open door takes changed settings along.
     command(['systemctl', 'restart', UNIT], timeout=240)
-    for _ in range(15):
+    for _ in range(30):  # The first connection takes some seconds.
         code, line = status()
         if code == 0:
             break

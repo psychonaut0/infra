@@ -23,6 +23,8 @@ services:
       GOMEMLIMIT: 100MiB
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
+    # No name server: itself, where nobody listens. Container names still work.
+    dns: [127.0.0.1]
     networks: [stack, door]
     mem_limit: 160m
     memswap_limit: 160m
