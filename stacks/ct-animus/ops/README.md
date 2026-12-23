@@ -129,7 +129,17 @@ socket, with `default_transaction_read_only=on`; it reads no password and prints
 secret. It also compares the provider's list of return addresses. The website's address
 comes from `ANIMUS_ACCOUNT_RETURN_ADDRESS`, so `--setting-from` names the two containers
 that read it; the check prints how many addresses it expects, never one of them, and
-refuses to run without the option while the blueprint uses the setting. Exit 0 is PASS, 1 lists each difference, 2 means it could not run. It needs
+refuses to run without the option while the blueprint uses the setting.
+
+It reports every application, every provider of any kind and every source that the
+blueprint does not declare, by name; only Authentik's own source `authentik-built-in` is
+expected. The ingress lets every client in to the authorize and token addresses, so
+whatever is added on the admin pages is reachable from the internet at once, before the
+next daily run reports it. **Known limit:** the settings of the stages are not compared,
+for example `show_matched_user` or the text of the refusal. A stage changed on the admin
+pages stays unnoticed until the blueprint is applied again.
+
+Exit 0 is PASS, 1 lists each difference, 2 means it could not run. It needs
 PyYAML on the host, or `--yaml-via <auth-worker container>` to parse the blueprint
 inside the Auth image. The expectation, residual cases and install procedure are in
 [the stack README](../README.md#install-path-drift-check-and-rollback-chain). A
@@ -148,8 +158,15 @@ neither does a value of another form. The drift check reports both.
 
 After a changed value (also after removing it):
 
-1. Recreate both containers, so that both have the new value:
-   `docker compose up -d --no-deps auth-server auth-worker`.
+1. Restart the stack through its unit, never with raw Compose commands: the start checks
+   holds and control state and recreates every container with the new value.
+
+   ```sh
+   systemctl stop animus-stack.service
+   python3 check-config.py --inspect-image
+   systemctl start animus-stack.service
+   ```
+
 2. Apply the setup once **with its stored context**: in the Authentik admin interface,
    Customization > Blueprints, the instance with the path `ct-animus/alkion-lan.yaml`,
    **Apply**. Without the interface, this sends the same task to the worker:
@@ -174,7 +191,7 @@ falls back to its closed profile and nobody can sign in until step 2 is done aga
 drift check reports that state too. A restart alone does not apply a changed value: the
 file itself is the same, and the worker only applies a file that changed.
 
-To go back to the setup from before this setting, apply
+To go back to the setup from before 2026-12-23, apply
 `rollback/alkion-lan-20261223-rollback.yaml` **before** the old `alkion-lan.yaml` or the old
 image comes back. The old file straight over the new state refuses every sign-in.
 

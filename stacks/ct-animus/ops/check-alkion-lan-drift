@@ -14,6 +14,9 @@ the live database with values DERIVED FROM THE BLUEPRINT FILE (never a hand-copi
   - the application's engine mode, its provider's client and flows;
   - the provider's exact list of return addresses, with the one of the setting
     ANIMUS_ACCOUNT_RETURN_ADDRESS (see below) when it is set, and no other;
+  - no application and no provider of any kind besides the declared ones, and no source
+    besides Authentik's own account store: the ingress lets every client in to the
+    authorize and token addresses, so a second one would be public at once;
   - the sha256 of every expression policy and scope mapping the file declares;
   - no brand flow pointing at a flow the file declares, and a brand authentication flow
     always set (unset falls back to the first authentication flow by slug, an Alkion flow);
@@ -30,8 +33,10 @@ inside BEGIN READ ONLY, through `docker exec` into the Auth database container a
 authentik role over the local socket: no password is read or needed. The one setting is
 read in the containers given with --setting-from (the auth server and the worker), because
 the server's rules and the worker's apply both read it there; no other variable is read.
-Output names flows, stages, policies and attributes only; it never prints secrets, hashes,
-addresses or record values.
+Output names flows, stages, policies, attributes and undeclared applications, providers and
+sources only; it never prints secrets, hashes, addresses or other record values.
+Known limit: the settings of the stages (for example show_matched_user or the refusal text)
+are not compared.
 Exit 0: no drift. Exit 1: drift (each difference listed). Exit 2: the check could not run.
 
 On CT117 (root), from the stack directory, with the reviewed values from the
@@ -64,6 +69,7 @@ TAGS = ("!KeyOf", "!Find", "!Context", "!AtIndex", "!If", "!Condition", "!Format
 SETTING = "ANIMUS_ACCOUNT_RETURN_ADDRESS"
 # The same pattern as in the rules animus-lan-pkce and animus-lan-authorization-entry.
 RETURN_ADDRESS = re.compile(r"https://[a-z0-9.-]+(:[0-9]{1,5})?/account/callback")
+BUILT_IN_SOURCE = "authentik-built-in"
 SAFE = re.compile(r"[A-Za-z0-9_.:/ -]{1,200}")
 
 
@@ -325,6 +331,9 @@ SELECT json_build_object(
                    o._redirect_uris)), '[]')
                    FROM app LEFT JOIN authentik_core_provider c ON c.id = app.provider_id
                    LEFT JOIN authentik_providers_oauth2_oauth2provider o ON o.provider_ptr_id = c.id),
+  'all_applications', (SELECT coalesce(json_agg(slug ORDER BY slug), '[]') FROM authentik_core_application),
+  'all_providers', (SELECT coalesce(json_agg(name ORDER BY name), '[]') FROM authentik_core_provider),
+  'all_sources', (SELECT coalesce(json_agg(slug ORDER BY slug), '[]') FROM authentik_core_source),
   'expressions', (SELECT coalesce(json_object_agg(p.name, encode(sha256(convert_to(e.expression, 'UTF8')), 'hex')), '{{}}')
                   FROM authentik_policies_expression_expressionpolicy e JOIN authentik_policies_policy p
                   ON p.policy_uuid = e.policy_ptr_id WHERE p.name IN ({policies})),
@@ -459,6 +468,13 @@ def compare(expected, observed, file_sha512, profile=PROFILE):
                 failures.append(f"application {slug}: {lacking} declared return address(es) missing (was the blueprint "
                                 f"applied after a change of {SETTING}?)")
 
+    for kind, declared, present in (("application", expected["applications"], observed["all_applications"]),
+                                    ("provider", expected["providers"], observed["all_providers"]),
+                                    ("source", (BUILT_IN_SOURCE,), observed["all_sources"])):
+        # An admin chose these names: quoted, on one line and cut.
+        failures += [f"{kind} {json.dumps(name[:80])} exists but is not declared"
+                     for name in sorted(set(present) - set(declared))]
+
     for kind, wanted_hashes, actual_hashes in (("expression policy", expected["expressions"], observed["expressions"]),
                                                ("scope mapping", expected["mappings"], observed["mappings"])):
         for name, digest in sorted(wanted_hashes.items()):
@@ -540,7 +556,9 @@ def main(argv=None, runner=subprocess.run, out=sys.stdout):
         "stage_bindings": len(expected["stage_bindings"]), "policy_bindings": len(expected["policy_bindings"]),
         "expressions": len(expected["expressions"]), "mappings": len(expected["mappings"]),
         "return_addresses": sum(len(p["return_addresses"]) for p in expected["providers"].values()),
-        "brands": len(observed["brands"]), "instances": len(observed["instances"])}
+        "brands": len(observed["brands"]), "instances": len(observed["instances"]),
+        "applications": len(observed["all_applications"]), "providers": len(observed["all_providers"]),
+        "sources": len(observed["all_sources"])}
     if args.json:
         out.write(json.dumps({"pass": status == 0, "failures": failures if status != 2 else [],
                               "error": message, "checked": checked}, sort_keys=True) + "\n")

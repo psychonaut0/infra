@@ -53,7 +53,8 @@ def live(expected=EXPECTED, sha=SHA512):
                       for mode, kind, url in provider['return_addresses']]])
     return {'read_only': 'on', 'transaction_read_only': 'on', 'flows': list(expected['flows']),
             'stage_bindings': rows, 'policy_bindings': pbs, 'applications': apps,
-            'expressions': dict(expected['expressions']), 'mappings': dict(expected['mappings']),
+            'all_applications': list(expected['applications']), 'all_providers': list(expected['providers']),
+            'all_sources': ['authentik-built-in'], 'expressions': dict(expected['expressions']), 'mappings': dict(expected['mappings']),
             'brands': [{name: None for name in drift.BRAND_FLOWS} | {'flow_authentication': 'default-authentication-flow'}],
             'instances': [['ct-animus/alkion-lan.yaml', dict(drift.PROFILE), True, 'successful', sha]]}
 
@@ -197,6 +198,20 @@ class Comparison(unittest.TestCase):
         for label, mutate in cases.items():
             with self.subTest(case=label):
                 self.assertTrue(self.failures(mutate))
+
+    def test_every_further_application_provider_or_source_is_named(self):
+        for key, kind in (('all_applications', 'application'), ('all_providers', 'provider'), ('all_sources', 'source')):
+            with self.subTest(kind=kind):
+                self.assertEqual(self.failures(lambda o: o[key].append('second-one')),
+                                 [f'{kind} "second-one" exists but is not declared'])
+                (line,) = self.failures(lambda o: o[key].append('a\nPASS' + 'x' * 200))
+                self.assertNotIn('\n', line)
+                self.assertLess(len(line), 140)
+        # Whatever kind it is: the lists come from the base tables of all applications and providers.
+        text = drift.query(EXPECTED)
+        for table in ('authentik_core_application)', 'authentik_core_provider)', 'authentik_core_source)'):
+            self.assertIn('FROM ' + table, text)
+        self.assertEqual(self.failures(lambda o: o['all_sources'].clear()), [])
 
     def test_messages_name_the_drift_and_no_values(self):
         failures = self.failures(lambda o: (gate(o, 'animus-lan-login-gate').__setitem__(4, False),
