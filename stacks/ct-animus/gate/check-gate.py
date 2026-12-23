@@ -400,11 +400,14 @@ def check_sender(stage, check):
 def check_forged(stage, check):
     end, cases = [('Connection', 'close')], []
     for host, method, address in ((HUB, 'GET', '/account'), (HUB, 'POST', '/alkion-sync/v1/push'), (HUB, 'GET', '/v1/me'), (HUB, 'GET', ASSET + 'pages.css'),
-                                  (AUTH, 'GET', '/if/flow/animus-lan-normal/'), (AUTH, 'POST', '/application/o/token/'), (AUTH, 'GET', '/static/dist/x.js')):
+                                  (AUTH, 'GET', '/if/flow/animus-lan-normal/'), (AUTH, 'POST', '/application/o/token/'), (AUTH, 'GET', '/static/dist/x.js'),
+                                  (AUTH, 'POST', '/api/v3/flows/executor/animus-lan-normal/')):
         for name in [*FORBIDDEN, *(REWRITING if host == HUB else [])]:
             for times in (1, 2):
                 cases.append((host, method, address, end + [(name, 'forged.example')] * times))
     cases = [(h, m, a, hs + [('X-Test', str(i)), ('Cookie', 'a=1'), ('Authorization', 'Bearer x'), ('X-authentik-CSRF', 'token')]) for i, (h, m, a, hs) in enumerate(cases)]
+    # The login's limit on guessing goes by this one.
+    cases = [(h, m, a, hs + ([('Sec-Fetch-Site', ('cross-site', 'same-origin')[i % 2])] if h == AUTH else [])) for i, (h, m, a, hs) in enumerate(cases)]
     answers = stage.ask(cases)
     seen = {headers_of(e)['x-test'][0]: e for entries in stage.seen().values() for e in entries}
     for i, (case, raw) in enumerate(zip(cases, answers)):
@@ -415,6 +418,8 @@ def check_forged(stage, check):
             got = headers_of(entry)
             check.that(b'forged.example' not in entry['head'], f'{text}: arrives')
             check.that(got.get('cookie') == ['a=1'] and got.get('authorization') == ['Bearer x'] and got.get('x-authentik-csrf') == ['token'], f'{text}: the visitor\'s own headers are gone')
+            if case[0] == AUTH:
+                check.that(got.get('sec-fetch-site') == [dict(case[3])['Sec-Fetch-Site']], f'{text}: Sec-Fetch-Site arrives as {got.get("sec-fetch-site")}')
     failed = check.done(f'{len(FORBIDDEN)} forged headers, once and doubled, never arrive')
     cases = [(AUTH, m, a, end + [(name, '/if/admin/')] * times) for name in REWRITING for times in (1, 2)
              for m, a in (('GET', '/if/flow/animus-lan-normal/'), ('POST', '/application/o/token/'), ('GET', '/static/dist/x.js'))]

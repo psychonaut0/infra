@@ -2,13 +2,13 @@
 """The hourly report of this machine to the monitor at home.
 
 It has two halves, an entry of the monitor each, so that one trouble doesn't hide the
-other: fewer than ten failed sign-ins in the login's event list of the last hour; and the
+other: fewer than ten failed sign-ins of the last hour in the login's database; and the
 last run of the daily setup check passed and is younger than 26 hours. Anything it can't
 find out is bad. The reason is a few fixed words: never a name, an address or a token.
 The second entry also waits for the report: it is sent last, and only when the first was
 taken, so a missing report is that entry's alarm, and one alarm.
 
-Run as root on the CT by animus-report.timer. It only reads: the event list through
+Run as root on the CT by animus-report.timer. It only reads: the login's database through
 `docker exec` and `psql` in a read-only transaction, the check's result from systemd.
 
 Exit 0: the monitor took both halves, good or bad. 1: it didn't. 2: broken settings.
@@ -40,9 +40,15 @@ JUST_STARTED = 600
 RUNNING_WAITS = (10,) * 6
 SEND_WAITS = (20, 60, 120)
 
+# Wrong passwords and codes are events. A name no account has leaves none on a page that
+# asks name and password together, only a row in the reputation table: one for each name
+# as typed and address. A further try leaves its `updated` alone, so it is the first try.
 QUERY = """BEGIN READ ONLY;
-SELECT count(*) FROM public.authentik_events_event
- WHERE action = 'login_failed' AND created > now() - interval '1 hour';
+SELECT (SELECT count(*) FROM public.authentik_events_event
+         WHERE action = 'login_failed' AND created > now() - interval '1 hour')
+     + (SELECT count(*) FROM public.authentik_policies_reputation_reputation r
+         WHERE r.updated > now() - interval '1 hour' AND NOT EXISTS
+               (SELECT 1 FROM public.authentik_core_user u WHERE upper(u.username) = upper(r.identifier)));
 ROLLBACK;
 """
 

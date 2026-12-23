@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """The count of ops/send-animus-report against a real Authentik database.
 
-Failed sign-ins are made the real way, through the login's own flow: a wrong password, an
-unknown name and a wrong code. Then the program's own query counts them. Needs Docker, no
-root and no way to the internet; a few minutes. Creates containers and a network named
+Failed sign-ins are made the real way, through a login flow that asks name and password on
+one page, as ours does: wrong passwords, unknown names and a wrong code. Then the program's
+own query counts them. Needs Docker, no root and no way to the internet; a few minutes. Creates containers and a network named
 after --prefix and removes exactly those again.
 
     python3 ops/check-report-events.py [--prefix name] [--subnet 10.233.200.0/28]
@@ -26,6 +26,19 @@ AUTHENTIK = 'ghcr.io/goauthentik/server:2026.8.7'
 PASSWORD = 'check-only-password-1'
 BAD, NONE = 'too many failed sign-ins', None
 
+# Makes the throw-away login's default flow ask as `animus-lan-normal` does (blueprints/alkion-lan.yaml).
+ONE_PAGE = r'''
+from authentik.stages.identification.models import IdentificationStage
+from authentik.stages.password.models import PasswordStage
+stage = IdentificationStage.objects.get(name="default-authentication-identification")
+stage.password_stage = PasswordStage.objects.get(name="default-authentication-password")
+stage.user_fields = ["username"]
+stage.case_insensitive_matching = True
+stage.show_matched_user = True
+stage.pretend_user_exists = True
+stage.save()
+'''
+
 # Runs inside the login's container: one sign-in through the default flow, as a browser does it.
 VISITOR = r'''
 import base64, hashlib, hmac, http.cookiejar, json, struct, sys, time, urllib.request
@@ -45,9 +58,7 @@ shown = ask()
 for turn in range(6):
     stage = shown.get('component')
     if stage == 'ak-stage-identification':
-        shown = ask({'component': stage, 'uid_field': name})
-    elif stage == 'ak-stage-password':
-        shown = ask({'component': stage, 'password': password})
+        shown = ask({'component': stage, 'uid_field': name, 'password': password})
         if shown.get('component') == stage:
             print('refused password'); break
     elif stage == 'ak-stage-authenticator-validate':
@@ -105,6 +116,9 @@ def main():
     def counted():
         return report.failed_sign_ins(database, subprocess.run)
 
+    def number():
+        return int(sql(report.QUERY))
+
     def events():
         return int(sql("SELECT count(*) FROM authentik_events_event WHERE action = 'login_failed';"))
 
@@ -134,30 +148,61 @@ def main():
                 raise SystemExit('the login did not come up')
             time.sleep(5)
 
-        expect('a new login: nothing to count', (events(), counted()), (0, NONE))
-        expect('a right password', visit('akadmin', PASSWORD), 'ended at xak-flow-redirect')
-        expect('a sign-in that worked is another kind of event', events(), 0)
-        for turn in range(7):
-            expect(f'wrong password {turn + 1}', visit('akadmin', 'wrong'), 'refused password')
-        expect('an unknown name', visit('nobody-at-all', 'wrong'), 'refused password')
+        docker('exec', server, 'ak', 'shell', '-c', ONE_PAGE)
+
+        def wrong(name):
+            expect(f'refused: {name}', visit(name, 'wrong'), 'refused password')
+
+        def age(table, column, minutes, where='true'):
+            sql(f"UPDATE {table} SET {column} = now() - interval '{minutes} minutes' WHERE {where};")
+
+        event_table, try_table = 'authentik_events_event', 'authentik_policies_reputation_reputation'
+
+        expect('a new login: nothing to count', (number(), counted()), (0, NONE))
+        expect('a right name and password, on one page', visit('akadmin', PASSWORD), 'ended at xak-flow-redirect')
+        expect('a sign-in that worked counts nothing', (events(), number()), (0, 0))
+        for _ in range(3):
+            wrong('akadmin')
+        expect('wrong passwords of a known name', (events(), number()), (3, 3))
+        wrong('AkAdmin')
+        expect('a known name in other letters is counted once', (events(), number()), (4, 4))
+        sql(f"UPDATE {try_table} SET identifier = 'AKADMIN' WHERE identifier = 'akadmin';")
+        expect('however its row is written, it is no unknown name', number(), 4)
+        for name in ('nobody-one', 'nobody-two', 'nobody-three'):
+            wrong(name)
+        expect('unknown names are no events, and are counted', (events(), number()), (4, 7))
+        wrong('nobody-one')
+        expect('the same unknown name again from the same address', number(), 7)
         docker('exec', server, 'ak', 'shell', '-c',
                'from authentik.core.models import User\n'
                'from authentik.stages.authenticator_totp.models import TOTPDevice\n'
                'TOTPDevice.objects.create(user=User.objects.get(username="akadmin"), name="check",'
                ' key="11"*20, confirmed=True)')
         expect('a wrong code', visit('akadmin', PASSWORD), 'refused code')
-        expect('nine failed sign-ins are still good', (events(), counted()), (9, NONE))
-        expect('a tenth', visit('akadmin', 'wrong'), 'refused password')
-        expect('ten are bad', (events(), counted()), (10, BAD))
+        wrong('nobody-four')
+        expect('nine failed sign-ins are still good', (events(), number(), counted()), (5, 9, NONE))
+        wrong('nobody-five')
+        expect('ten are bad', (events(), number(), counted()), (5, 10, BAD))
 
-        sql("UPDATE authentik_events_event SET created = now() - interval '61 minutes' WHERE event_uuid = "
-            "(SELECT event_uuid FROM authentik_events_event WHERE action = 'login_failed' LIMIT 1);")
-        expect('one of them older than an hour: nine', counted(), NONE)
-        sql("UPDATE authentik_events_event SET created = now() - interval '59 minutes' "
-            "WHERE action = 'login_failed';")
-        expect('all ten 59 minutes old', counted(), BAD)
+        age(try_table, 'updated', 61, "identifier = 'nobody-two'")
+        expect('an unknown name older than an hour: nine', (number(), counted()), (9, NONE))
+        age(event_table, 'created', 61, "event_uuid = (SELECT event_uuid FROM authentik_events_event "
+            "WHERE action = 'login_failed' LIMIT 1)")
+        expect('a wrong password older than an hour: eight', number(), 8)
+        def times():
+            return sql(f"SELECT updated, expires FROM {try_table} WHERE identifier = 'nobody-two';")
+
+        # The login moves only the row's score: a name counts in the hour of its first try.
+        first = times()
+        wrong('nobody-two')
+        expect('a further try of that name leaves the times of its row', (times() == first, number()), (True, 8))
+        age(try_table, 'updated', 59)
+        age(event_table, 'created', 59, "action = 'login_failed'")
+        expect('all ten 59 minutes old', (number(), counted()), (10, BAD))
         sql("UPDATE authentik_events_event SET action = 'authorize_application' WHERE action = 'login_failed';")
-        expect('ten events of another kind', counted(), NONE)
+        expect('events of another kind: only the unknown names', (number(), counted()), (5, NONE))
+        age(try_table, 'updated', 61)
+        expect('all of it older than an hour', number(), 0)
 
         expect('a database that is not there', report.failed_sign_ins(f'{args.prefix}-none', subprocess.run),
                "the login's event list can't be read")

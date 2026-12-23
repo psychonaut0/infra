@@ -120,17 +120,81 @@ CT from the stack directory, with the forward and rollback values recorded in th
 
 ```sh
 ops/check-alkion-lan-drift --db-container "$(docker compose ps -q auth-postgres)" \
+  --setting-from "$(docker compose ps -q auth-server)" \
+  --setting-from "$(docker compose ps -q auth-worker)" \
   --expect-sha512 FORWARD_SHA512 --expect-sha512 ROLLBACK_SHA512
 ```
 
 It reads through `docker exec` and `psql` as the `authentik` role over the local
 socket, with `default_transaction_read_only=on`; it reads no password and prints no
-secret. Exit 0 is PASS, 1 lists each difference, 2 means it could not run. It needs
+secret. It also compares the provider's list of return addresses. The website's address
+comes from `ANIMUS_ACCOUNT_RETURN_ADDRESS`, so `--setting-from` names the two containers
+that read it; the check prints how many addresses it expects, never one of them, and
+refuses to run without the option while the blueprint uses the setting.
+
+It reports every application, every provider of any kind and every source that the
+blueprint does not declare, by name; only Authentik's own source `authentik-built-in` is
+expected. The ingress lets every client in to the authorize and token addresses, so
+whatever is added on the admin pages is reachable from the internet at once, before the
+next daily run reports it. **Known limit:** the settings of the stages are not compared,
+for example `show_matched_user` or the text of the refusal. A stage changed on the admin
+pages stays unnoticed until the blueprint is applied again.
+
+Exit 0 is PASS, 1 lists each difference, 2 means it could not run. It needs
 PyYAML on the host, or `--yaml-via <auth-worker container>` to parse the blueprint
 inside the Auth image. The expectation, residual cases and install procedure are in
 [the stack README](../README.md#install-path-drift-check-and-rollback-chain). A
 recurring run (daily timer logging PASS/FAIL to the journal) is installed on the CT
 only with the owner's GO.
+
+## Return address
+
+`ANIMUS_ACCOUNT_RETURN_ADDRESS`, set in **both** the `auth-server` and the `auth-worker`
+container, adds the website's own sign-in address to the two of the app:
+`https://<host>[:port]/account/callback`, lower case, nothing after it. Empty or absent
+means the app's two only. The worker reads it when it applies the blueprint, for the
+provider's list; the server reads it on every sign-in, in two rules. An address works only
+when it is in both places, so one added on Authentik's admin pages alone opens nothing, and
+neither does a value of another form. The drift check reports both.
+
+After a changed value (also after removing it):
+
+1. Restart the stack through its unit, never with raw Compose commands: the start checks
+   holds and control state and recreates every container with the new value.
+
+   ```sh
+   systemctl stop animus-stack.service
+   python3 check-config.py --inspect-image
+   systemctl start animus-stack.service
+   ```
+
+2. Apply the setup once **with its stored context**: in the Authentik admin interface,
+   Customization > Blueprints, the instance with the path `ct-animus/alkion-lan.yaml`,
+   **Apply**. Without the interface, this sends the same task to the worker:
+
+   ```sh
+   docker compose exec -T auth-worker ak shell -c '
+   from authentik.blueprints.models import BlueprintInstance
+   from authentik.blueprints.v1.tasks import apply_blueprint
+   instance = BlueprintInstance.objects.get(path="ct-animus/alkion-lan.yaml")
+   apply_blueprint.send_with_options(args=(instance.pk,), rel_obj=instance)'
+   ```
+
+3. Run the drift check. It must pass, with three return addresses when the value is set
+   and two when it is not. Until step 2 has finished, up to a minute, it reports the
+   difference.
+
+Don't edit the instance itself (its context, for example) while an apply runs: the apply
+ends by saving the whole instance as it was at its start, and the edit is lost.
+
+**Never use `ak apply_blueprint`.** It ignores the instance's stored context, so the file
+falls back to its closed profile and nobody can sign in until step 2 is done again. The
+drift check reports that state too. A restart alone does not apply a changed value: the
+file itself is the same, and the worker only applies a file that changed.
+
+To go back to the setup from before 2026-12-23, apply
+`rollback/alkion-lan-20261223-rollback.yaml` **before** the old `alkion-lan.yaml` or the old
+image comes back. The old file straight over the new state refuses every sign-in.
 
 ## Backup and monitoring installation
 
@@ -206,7 +270,7 @@ sends a report every hour, in two entries. The message names the entry.
 | `closed: plain HTTP` | `http://hub.<domain>/healthz` gets 403 (Cloudflare's rule, else the gate) | the same |
 | `new notice: authentik`, `… Caddy`, `… cloudflared` | the newest security notice of the project is the one in the settings | the first look that sees another, 1 in 6 hours; then every day |
 | `notice list: authentik`, `… Caddy`, `… cloudflared` | that list can be read | 4 failed looks, 18 to 24 hours |
-| `failed sign-ins` | fewer than ten failed sign-ins in the last hour | the next report |
+| `failed sign-ins` | fewer than ten failed sign-ins in the last hour ([what counts](#hourly-report)) | the next report |
 | `report and setup check` | the report arrives, and the daily setup check passed | a failed check at the next report; a missing report 1 h 40 to 3 h 20 after the last |
 
 A redirect, a 5xx and no answer are failures of a closed place too. An alarm is told once,
@@ -269,7 +333,7 @@ here.
 
 | Entry and reason | What to do |
 | --- | --- |
-| `failed sign-ins`: `too many failed sign-ins` | Ten or more in the last hour. In Authentik's admin pages, Events, filter "Login Failed": from where, which name. Your own typing: it ends by itself. Somebody else: close the door. A refused **code** means that the password was right: change it at once. |
+| `failed sign-ins`: `too many failed sign-ins` | Ten or more in the last hour. From where, which name: in Authentik's admin pages, Events, filter "Login Failed", for wrong passwords and codes; names that no account has are not there, [list them](#names-without-an-account). Your own typing: it ends by itself. Somebody else: close the door. A refused **code** means that the password was right: change it at once. |
 | `failed sign-ins`: `the login's event list can't be read` | `docker ps`: is `ct-animus-auth-postgres-1` up and healthy? |
 | `report and setup check`: `the setup check failed` | `journalctl -u alkion-lan-drift.service -n 50` lists the differences. A change you don't know: close the door first. After the repair: `systemctl start alkion-lan-drift.service`. |
 | … `the setup check has not run`, `… older than 26 hours` | `systemctl status alkion-lan-drift.timer`, then start the service once. |
@@ -277,11 +341,30 @@ here.
 | … `the setup check is still running` | It takes seconds. `systemctl status alkion-lan-drift.service`. |
 | `report and setup check`, no reason: no report | This machine or `animus-report.timer` is off, ct-mgmt can't be reached, the token differs (the journal then says `HTTP 401`), or the monitor didn't take the other half. |
 
+#### Names without an account
+
+The sign-in page asks name and password together. There Authentik refuses a name that no
+account has without writing an event; it only notes the name and the address in its
+reputation table. This shows those of the last day, with the time of the first try (UTC):
+
+```sh
+docker exec -e PGOPTIONS='-c default_transaction_read_only=on' ct-animus-auth-postgres-1 psql -X -U authentik -d authentik -c "SELECT r.updated AS first_try, r.ip AS address, r.identifier AS name FROM authentik_policies_reputation_reputation r WHERE r.updated > now() - interval '1 day' AND NOT EXISTS (SELECT 1 FROM authentik_core_user u WHERE upper(u.username) = upper(r.identifier)) ORDER BY r.updated"
+```
+
 ## Hourly report
 
-`send-animus-report` counts the login's failed sign-ins of the last hour (wrong password,
-unknown name, wrong code) in Authentik's event list, read-only, and takes the last result
-of `alkion-lan-drift.service` from systemd. Under ten is good for the one entry, a passed
+`send-animus-report` counts the login's failed sign-ins of the last hour, read-only, in
+Authentik's database, and takes the last result of `alkion-lan-drift.service` from systemd.
+One number of two parts:
+
+- **every wrong password and wrong code** of an account, from the event list;
+- **every name without an account, once for each address** it comes from, in the hour of its
+  first try. The same name from the same address is not counted again until the login has
+  dropped its note, about a day after that first try; written in other letters it counts as
+  another name. So many guesses at many names raise the alarm, many at one unknown name
+  don't; none of them can get in.
+
+Under ten is good for the one entry, a passed
 check younger than 26 hours for the other; anything it can't find out is bad. The setup
 check's entry goes last, and only when the monitor took the other one: it alone waits for
 the report, so a missing report is one alarm. It sends no name, address or token, and the

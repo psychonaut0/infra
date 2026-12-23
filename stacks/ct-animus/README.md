@@ -23,7 +23,7 @@ Verified against upstream on 2026-10-30:
 
 | Input | Pin and reason |
 | --- | --- |
-| Authentik | Operator input `AUTH_IMAGE` plus `AUTH_IMAGE_ID`: a privately loaded `local/animus-auth:<tag>` image recorded by image ID, like the API, and never pulled. The upstream base is `2026.8.5`, OCI index `sha256:602227a86455d6772e3d16b7d852713c4f864f40df5df894abd1285bb53979a5`; which reviewed build to load is an operator decision outside this repository. |
+| Authentik | Operator input `AUTH_IMAGE` plus `AUTH_IMAGE_ID`: a privately loaded `local/animus-auth:<tag>` image recorded by image ID, like the API, and never pulled. The upstream base is `2026.8.7`, OCI index `sha256:1675a017c46ba7f4f15333aeafeeb64538c581673bcbcd36af872cdf7de4e7f7` (looked up 2026-12-23; before `2026.8.5`); which reviewed build to load is an operator decision outside this repository. |
 | PostgreSQL | `17.11-bookworm`, OCI index `sha256:839fbb5a4942a7758dd93e18b42ea5649807491a0545b5eeeb8f0b8bb11857a5`; supported patch on existing major 17, replaces rehearsal `17.6`. |
 | API | Operator supplies a private `local/animus-api:sha-<revision>` tag, exact local image ID and archive checksum from the qualified non-root production build. The configured recovery profile `alkion-sync-v1` needs an image that supports it; `native-workout-v1` is the rollback profile. |
 
@@ -243,7 +243,8 @@ through the supported [public flow executor](https://api.goauthentik.io/flow-exe
 using a fresh anonymous request to loopback inside that server with the canonical
 Host. The probe prints only HTTP status and a whitelisted component, never response
 headers, cookies, URLs, error messages, password/hash or challenge fields. The exact
-2026.8.5 response remains a runtime check: only documented access denial passes;
+response of the installed version remains a runtime check: only documented access
+denial passes;
 any other component/unavailable response keeps final login stopped for inspection.
 
 ```sh
@@ -341,14 +342,20 @@ checks sit on the bindings of the stages that grant access, not on Prompt pages:
 - the **entry gate**, a re-evaluated policy on the username+password binding, starts
   the 300 s ceremony clock and binds the session envelope on the first request and
   never renews it; it refuses restored, redirected, user-switch or already
-  authenticated plans and any change of session user or login event;
+  authenticated plans and any change of session user or login event. Since 2026-12-23
+  it also limits guessing: ten sent forms per connection (an IPv6 /64 counts as one) in
+  any 15 minutes, and none that another website sends. A refused form ends in the notice
+  at once, and neither its name nor its password is looked at
+  ([details and measurements](qualification/p1/README.md#public-access-2026-12-23));
+- the **code page** is shown only when this sign-in has identified an account;
 - the **login gate**, on the User Login binding, runs in the request that logs in and
   re-checks everything the final Prompt used to (ceremony age, same subject and
   session, active non-admin normal-group account, password method, the user's own
   confirmed TOTP device, no user-switch context). Only its success path writes the
   `hub_policy_*` marker, including `hub_policy_gate`;
 - a **notice** (a re-evaluated Deny stage, explanation only) after login shows
-  "Sign-in couldn't be completed. Go back to Alkion and tap Connect again.";
+  "Sign-in couldn't be completed. Go back to where you started and try again. After
+  several tries, wait 15 minutes first.";
 - the **authorization flow has no stages**, so the authorize view issues the code in
   the same request whose application policy passed. That policy requires a fresh
   qualified login written by the login gate and bound to exactly this request, lets
@@ -404,10 +411,17 @@ the live file by itself, an edited and applied file would match itself, so the f
 sha512 must also be one of the reviewed values given with `--expect-sha512`
 (repeatable; at least one is mandatory, otherwise exit 2). Exit 0 PASS, 1 drift, 2
 could not run. It needs PyYAML on the host, or `--yaml-via <auth-worker>` to parse
-inside the Auth image. Run it at install, after any admin change, and on a schedule.
+inside the Auth image, and `--setting-from` for the two containers that read the return
+address ([the command](ops/README.md#alkion-lan-drift-check)). Run it at install, after
+any admin change, and on a schedule.
 
-Rollback chain: `rollback/alkion-lan-20261123-rollback.yaml` is valid only from the
-redesigned state. It is the blueprint deployed before (infra `c693d82`) plus guarded
+Rollback chain: `rollback/alkion-lan-20261223-rollback.yaml` comes first. It is valid
+only from the state of 2026-12-23 (guess limit, hidden code page) and restores the setup
+deployed before, on the new and on the old image. **Never put an older file straight over
+the newer state:** the code page would stay hidden and every sign-in be refused.
+
+`rollback/alkion-lan-20261123-rollback.yaml` is the step before that, valid only from the
+redesigned state of November. It is the blueprint deployed before (infra `c693d82`) plus guarded
 removal of the gate and notice bindings and the engine mode reset, and restores the
 6-page flow exactly. Install it by the same hidden-file path, then run the same pinned
 drift check (the live file now holds the rollback, whose sha512 is one of the pins). Its
@@ -448,7 +462,7 @@ Do not replace the issuer with a container name or loopback URL.
 
 The explicit application policy requires the registered client, one of the two
 registered callbacks and S256 PKCE; `client_type: public` alone is not that
-requirement. Authentik 2026.8.5 has no provider-level PKCE requirement field, so
+requirement. Authentik 2026.8.7 has no provider-level PKCE requirement field, so
 none is added. That policy acts at authorization only: at token exchange Authentik
 core checks the verifier against the stored S256 challenge, and no policy re-checks
 refresh. Production/device wrong/missing verifier, wrong
@@ -656,7 +670,7 @@ source changes. Selecting the profile is a separate, owner-approved operator ste
   exact string removes the `animus-lan-issuance-closed` application binding. Any
   other scalar value, or no key, closes it again on the next apply; malformed
   values (a list or object) fail the apply. Closing stops new authorizations
-  only. In 2026.8.5 the authorization-code and refresh-token grants never
+  only. In 2026.8.7 the authorization-code and refresh-token grants never
   evaluate application policies, so unredeemed codes and issued refresh tokens
   survive it (Alkion requests `offline_access`; refresh tokens keep the default
   30 days). The kill path is the operator deleting the user's authorization

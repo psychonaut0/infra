@@ -189,10 +189,10 @@ def is_shut(table):
 
 # --- the containers ----------------------------------------------------------
 
-def container_ids():
-    """What `docker ps` lists. Whether something is still there is asked here:
+def container_ids(*, running=False):
+    """What `docker ps` lists. Whether something is there or runs is asked here:
     a failing `docker inspect` must not look like "none"."""
-    return command(['docker', 'ps', '-aq', '--no-trunc', '--filter',
+    return command(['docker', 'ps', '-q' if running else '-aq', '--no-trunc', '--filter',
                     f'label=com.docker.compose.project={PROJECT}'], timeout=20).stdout.split()
 
 
@@ -313,7 +313,13 @@ def status():
     if state == 'activating':
         return 1, 'NOT OPEN YET: starting, or trying again after a failure. See: journalctl -u ' + UNIT
     active = state == 'active'
-    running = any(item['State']['Running'] for item in containers().values())
+    try:
+        running = container_ids(running=True)
+        unknown = set(running) - set(containers()) if running else None
+    except ERRORS as error:
+        return 1, f'NOT KNOWN whether the door is open: Docker does not answer ({reason_of(error)}).'
+    if unknown:
+        return 1, 'NOT KNOWN whether the door is as planned: containers run, but Docker cannot describe them.'
     if not running and not active:
         if not enabled:
             return 3, 'CLOSED. It stays closed after a restart.'
