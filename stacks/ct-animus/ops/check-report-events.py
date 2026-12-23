@@ -3,7 +3,8 @@
 
 Failed sign-ins are made the real way, through a login flow that asks name and password on
 one page, as ours does: wrong passwords, unknown names and a wrong code. Then the program's
-own query counts them. Needs Docker, no root and no way to the internet; a few minutes. Creates containers and a network named
+own query counts them. At the end it runs the guide's commands for a known password and
+refused codes (README.md) as they stand there. Needs Docker, no root and no way to the internet; a few minutes. Creates containers and a network named
 after --prefix and removes exactly those again.
 
     python3 ops/check-report-events.py [--prefix name] [--subnet 10.233.200.0/28]
@@ -12,6 +13,7 @@ import argparse
 import importlib.machinery
 import importlib.util
 from pathlib import Path
+import re
 import subprocess
 import time
 
@@ -77,6 +79,16 @@ for turn in range(6):
     else:
         print('ended at', stage); break
 '''
+
+
+def guide(container, name):
+    """The guide's three commands for the machine, for this container and account."""
+    text = (HERE / 'README.md').read_text()
+    here = re.findall(r'^(docker exec .*ct-animus-auth-worker-1 ak .*)$', text, re.MULTILINE)
+    there = re.findall(r'^ssh (?:-t )?ct-animus (.*ct-animus-auth-worker-1 ak .*)$', text, re.MULTILINE)
+    if len(here) != 3 or [line.replace("'docker", 'docker').replace('"\' 2>', '" 2>') for line in there] != here:
+        raise SystemExit("the guide's commands for the machine and over ssh are not the same three")
+    return [line.replace('ct-animus-auth-worker-1', container).replace('NAME', name, 1) for line in here]
 
 
 def docker(*args, check=True, text=None):
@@ -203,6 +215,32 @@ def main():
         expect('events of another kind: only the unknown names', (number(), counted()), (5, NONE))
         age(try_table, 'updated', 61)
         expect('all of it older than an hour', number(), 0)
+
+        # What the guide says for a known password and refused codes.
+        def shell(command, text=None):
+            result = subprocess.run(['bash', '-c', command], capture_output=True, text=True, input=text, timeout=120)
+            return (result.stdout.strip().splitlines() or [''])[-1]
+
+        def right(password):
+            return visit('akadmin', password, 'right', '11' * 20)
+
+        change, lift, end = guide(worker, 'akadmin')
+        nobody = [command.replace('akadmin', 'nobody-one') for command in (lift, end)]
+        for command in nobody:
+            expect('a name without an account', shell(command), 'no such account, nothing changed')
+        sql("UPDATE authentik_stages_authenticator_totp_totpdevice SET throttling_failure_count = 12, "
+            "throttling_failure_timestamp = now();")
+        expect('the right code after many wrong ones', right(PASSWORD), 'refused code')
+        expect('the guide lifts the wait', shell(lift), 'wait lifted, devices: 1')
+        expect('the right code afterwards', right(PASSWORD), 'ended at xak-flow-redirect')
+        changed = PASSWORD + '-changed'
+        expect('the guide changes the password', shell(change.replace(' -it ', ' -i '), f'{changed}\n{changed}\n'),
+               "Password changed successfully for user 'akadmin'")
+        expect('the old password', visit('akadmin', PASSWORD), 'refused password')
+        expect('the new one gets to the code', visit('akadmin', changed), 'refused code')
+        sessions = 'SELECT count(*) > 0 FROM authentik_core_authenticatedsession;'
+        expect('a new password ends no session', sql(sessions), 't')
+        expect('the guide ends them', (shell(end).startswith('ended, sessions, codes, access, refresh: '), sql(sessions)), (True, 'f'))
 
         expect('a database that is not there', report.failed_sign_ins(f'{args.prefix}-none', subprocess.run),
                "the login's event list can't be read")

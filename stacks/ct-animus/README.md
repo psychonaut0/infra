@@ -131,8 +131,9 @@ and build tools off the CT. No TUN or local Tailscale daemon is required.
    binds its own file read-only at `/run/animus/strong-auth-policy.json` and selects
    it with `HUB_STRONG_AUTH_POLICY_FILE`. The two name the provider of their own
    registry and otherwise carry the same policy ID, start and evidence hash. No API trust-policy content or production
-   qualification receipt is supplied by this repository; actual policy/hash/
-   not-before remain UNSET until private final P1 acceptance.
+   qualification receipt is supplied by this repository. At the old address both files
+   hold the placeholder; the real policy ID, start and evidence hash come with the
+   public one ([the table](#the-servers-address)).
 4. Use `python3 check-config.py` for secret-safe validation; once the images are
    loaded, use `python3 check-config.py --inspect-image`, which checks both recorded
    image IDs with `docker image inspect` (and the API's non-root user). These never print the
@@ -321,9 +322,10 @@ instance (hidden files excepted), so only `alkion-lan.yaml` may ever live there;
 `check-config.py` enforces that. The provider
 configuration preserves the existing provider/application name, client ID/slug
 `alkion-lan`, per-provider issuer, UUID subject, ten-minute access tokens and
-existing RSA signing-certificate reference. It registers exactly two strict
-callbacks: `dev.animusstudio.alkion.dev:/oauth2redirect` and
-`http://127.0.0.1:43819/callback` (see the profile below).
+existing RSA signing-certificate reference. It registers two strict callbacks of the app,
+`dev.animusstudio.alkion.dev:/oauth2redirect` and `http://127.0.0.1:43819/callback` (see
+the profile below). With the setting `ACCOUNT_RETURN_ADDRESS` the server's own is the
+third ([return address](ops/README.md#return-address)).
 
 Application-specific `animus-lan-*` flows require password plus TOTP. Missing TOTP
 denies; submitted fields never supply proof/time. Separate controlled enrollment and
@@ -440,8 +442,9 @@ The internal trusted login-event key is `hub_policy_id`; only the signed public
 claim remains `hub_authentication_policy`, with `hub_factor_time`. Original-grant
 subject/event/authentication-time association must hold; refresh retains the
 original conservative bound or loses proof and cannot acquire a later login's
-strength. The retained experimental policy ID is not an activated API trust
-policy. `STRONG_AUTH_POLICY_FILE` qualification receipt/ID/not-before remain UNSET.
+strength. The server trusts this proof only at the public address, where
+`STRONG_AUTH_POLICY_FILE` carries the real policy with its ID, evidence hash and start.
+At the old address the placeholder is there and no sign-in counts as strong.
 The custom openid mapping uses a direct blueprint reference; profile/offline_access
 use unambiguous managed mappings, preserving the native requested scopes.
 
@@ -455,12 +458,13 @@ No synthetic fixture identities or private qualification evidence belong here.
 
 After blueprint application, verify the actual provider fields and RSA/RS256 key
 from the running instance, not just a successful worker healthcheck. The exact API
-registry must select `http://auth.lan/application/o/alkion-lan/`, singleton
+registry must select `http://auth.lan/application/o/alkion-lan/` at the old address and
+`https://auth.<domain>/application/o/alkion-lan/` at the public one, singleton
 client/audience `alkion-lan`, matching discovery/JWKS and same-origin UserInfo.
 Verify discovery through the canonical host from clients and application containers.
 Do not replace the issuer with a container name or loopback URL.
 
-The explicit application policy requires the registered client, one of the two
+The explicit application policy requires the registered client, one of the
 registered callbacks and S256 PKCE; `client_type: public` alone is not that
 requirement. Authentik 2026.8.7 has no provider-level PKCE requirement field, so
 none is added. That policy acts at authorization only: at token exchange Authentik
@@ -490,6 +494,10 @@ use its secret-safe event views and external health checks for diagnosis.
 
 ## Stock Caddy, DNS and private reachability
 
+This is the old way, inside the house. The public names don't use it. Once the phone uses
+the public address, `auth.lan` answers only on the Proxmox host. The client checks below
+then fail from everywhere else, and that is right.
+
 Use the existing CLI for each temporary `.lan` name, with private operator values:
 
 ```sh
@@ -502,8 +510,9 @@ The login name's block is now the reviewed `auth.lan` edge described under
 [owner-commissioning profile](#owner-commissioning-profile); `infra dns ls`
 reports it as raw. Never re-add it with `infra dns add`.
 
-The names in the API trust registry, Authentik base URL and clients must match
-exactly. Central Caddy forwards only to those two allowlisted ports; the Authentik
+At the old address the names in the API trust registry, Authentik base URL and clients
+must match exactly; for the public one see [the server's address](#the-servers-address).
+Central Caddy forwards only to those two allowlisted ports; the Authentik
 trusted-proxy setting is the central Caddy IP `/32` and the internal network with
 the gate, `GATE_SUBNET`. Review existing Caddy
 forwarding behavior and prove spoofed Host/proto/forwarding headers do not change
@@ -519,7 +528,7 @@ hosts entries pointing to central Caddy, or configure the local resolver to rout
 client, use an explicitly selected interface's route-only `~lan` DNS configuration;
 if it is not active, configure the actual OS resolver instead. Confirm phone DNS
 on both Wi-Fi and remote tailnet; do not assume MagicDNS or an IP route provides it.
-Record how to undo temporary hosts/resolver entries before the later HTTPS move.
+Record how to undo temporary hosts/resolver entries; the public address needs none.
 
 Run `check-private.sh` with exported `API_FQDN`, `LOGIN_FQDN`, `PROXY_IPV4`,
 `OIDC_SLUG` separately from LAN and remote clients. It uses the actual resolver,
@@ -558,6 +567,10 @@ Cloudflare -> tunnel (cloudflared) -> gate (Caddy) -> api, or auth-server as aut
 /usr/local/lib/animus-door/door.py open     # also after a restart
 /usr/local/lib/animus-door/door.py status   # one line; exit code 0 open, 3 closed, 1 neither
 ```
+
+From another computer: `ssh ct-animus /usr/local/lib/animus-door/door.py close`. From a
+phone, away from home, the two names are taken away at Cloudflare instead:
+[which way when](ops/README.md#close-the-door).
 
 `close` needs neither Cloudflare nor working settings, and goes on when a step fails or
 hangs. First the firewall blocks the tunnel program completely, which works without
@@ -681,8 +694,9 @@ source changes. Selecting the profile is a separate, owner-approved operator ste
   30 days). The kill path is the operator deleting the user's authorization
   codes, access and refresh tokens and sessions, and deactivating the user.
 - **What it opens.** Only the `alkion-lan` public client: authorization code with
-  a 43-character S256 challenge and exactly two strict redirects, the Android Dev
-  callback and `http://127.0.0.1:43819/callback`. Port 43819 is Alkion's
+  a 43-character S256 challenge and strict redirects only: the Android Dev callback,
+  `http://127.0.0.1:43819/callback` and, with `ACCOUNT_RETURN_ADDRESS`, the server's own
+  page. Port 43819 is Alkion's
   documented Linux loopback callback; the private owner-token helper and the
   future Linux client share it. It is a fixed port, with no range or pattern, and
   a listener that cannot bind it fails. The password+TOTP login, the
