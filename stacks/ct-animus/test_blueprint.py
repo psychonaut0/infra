@@ -19,6 +19,7 @@ import json
 import os
 from pathlib import Path
 import threading
+import time
 from types import ModuleType, SimpleNamespace as NS
 from urllib.parse import urlencode
 import unittest
@@ -80,7 +81,7 @@ ACCESS_ROLLBACK_DOCUMENT = yaml.load(ACCESS_ROLLBACK.read_text(), Loader=Loader)
 PINNED = {'negate': False, 'failure_result': False, 'enabled': True, 'timeout': 30}
 GATED = {'evaluate_on_plan': False, 're_evaluate_policies': True, 'invalid_response_action': 'retry',
          'policy_engine_mode': 'all'}
-NOTICE = ("Sign-in couldn't be completed. Go back to Alkion and tap Connect again. "
+NOTICE = ("Sign-in couldn't be completed. Go back to where you started and try again. "
           'After several tries, wait 15 minutes first.')
 SETTING = 'ANIMUS_ACCOUNT_RETURN_ADDRESS'
 ACCOUNT = 'https://hub.example.org/account/callback'
@@ -169,9 +170,11 @@ def stock_imports():
     authorize_view.SESSION_KEY_LAST_LOGIN_UID = LAST_LOGIN
     django_cache = ModuleType('django.core.cache')
     django_cache.cache = CACHE
+    django_db = ModuleType('django.db')
+    django_db.connection = django_db.transaction = DATABASE
     with patch.dict('sys.modules', {'authentik.events.signals': signals, 'authentik.flows.views.executor': executor,
                                     'authentik.providers.oauth2.views.authorize': authorize_view,
-                                    'django.core.cache': django_cache}):
+                                    'django.core.cache': django_cache, 'django.db': django_db}):
         yield
 
 
@@ -180,7 +183,7 @@ class Cache:
     `rows` maps a key to its remaining life; `lost` holds keys another request takes first."""
 
     def __init__(self):
-        self.rows, self.calls, self.lost, self.reads = {}, [], set(), 0
+        self.rows, self.calls, self.lost, self.stale, self.reads = {}, [], set(), set(), 0
         self.lock = threading.Lock()
 
     def reset(self):
@@ -191,7 +194,15 @@ class Cache:
         return {key: 'claimed' for key in keys if key in self.rows}
 
     def add(self, key, value, timeout):
+        """`stale` holds keys whose expired row is still there: as in the real store it is
+        found first and deleted by its key in a step of its own, whoever has it by then."""
+        found = key in self.stale
+        if found:
+            time.sleep(0.001)
         with self.lock:
+            if found:
+                self.stale.discard(key)
+                self.rows.pop(key, None)
             self.calls.append((key, timeout))
             if key in self.rows or key in self.lost:
                 return False
@@ -200,6 +211,43 @@ class Cache:
 
 
 CACHE = Cache()
+
+
+class Database:
+    """django.db's connection and transaction: advisory locks that end with their transaction."""
+
+    def __init__(self):
+        self.locks, self.log, self.here, self.guard = {}, [], threading.local(), threading.Lock()
+        self.timeout = False
+
+    @contextmanager
+    def atomic(self, durable=False):
+        if getattr(self.here, 'held', None) is not None:
+            raise RuntimeError('durable atomic block nested')
+        self.here.held, self.here.durable = [], durable
+        try:
+            yield
+        finally:
+            for lock in self.here.held:
+                lock.release()
+            self.here.held = None
+
+    @contextmanager
+    def cursor(self):
+        yield self
+
+    def execute(self, sql, params=()):
+        self.log.append((sql, tuple(params)))
+        if 'pg_advisory_xact_lock' in sql:
+            if self.timeout:
+                raise RuntimeError('canceling statement due to lock timeout')
+            with self.guard:
+                lock = self.locks.setdefault(params[0], threading.Lock())
+            lock.acquire()
+            self.here.held.append(lock)
+
+
+DATABASE = Database()
 
 
 def authorize(**changes):
@@ -429,7 +477,7 @@ class FlowSimplificationTests(unittest.TestCase):
             'identifiers': {'name': 'animus-lan-normal-identification'},
             'attrs': {'user_fields': ['username'], 'password_stage': Tag('!KeyOf', 'password'),
                       'captcha_stage': None, 'webauthn_stage': None, 'case_insensitive_matching': True,
-                      'show_matched_user': False, 'pretend_user_exists': True, 'enable_remember_me': False,
+                      'show_matched_user': True, 'pretend_user_exists': True, 'enable_remember_me': False,
                       'enrollment_flow': None, 'recovery_flow': None, 'passwordless_flow': None,
                       'sources': [], 'show_source_labels': False}})
         self.assertEqual(BY_ID['password']['attrs']['backends'], ['authentik.core.auth.InbuiltBackend'])
@@ -855,10 +903,10 @@ class RedesignShapeTests(unittest.TestCase):
 
 
 def gate_request(policy, context, now_user=None, event=None, stage='animus-lan-normal-identification', order=10,
-                 method='GET'):
+                 method='GET', headers=None):
     binding = NS(stage=NS(name=stage), order=order, target_id=UUID(FLOW))
     plan = NS(flow_pk=FLOW, bindings=[binding], context=context)
-    http = NS(method=method, session={SESSION_KEY: plan, SESSION_GET: {'next': authorize_url()}},
+    http = NS(method=method, headers=headers or {}, session={SESSION_KEY: plan, SESSION_GET: {'next': authorize_url()}},
               user=now_user or user(None, is_authenticated=False), event=event)
     pending = context.get('pending_user')
     return NS(http_request=http, user=pending or http.user, context={'flow_plan': plan}, obj=None), plan
@@ -978,9 +1026,11 @@ class GuessLimitTests(unittest.TestCase):
 
     def setUp(self):
         CACHE.reset()
+        DATABASE.__init__()
 
-    def send(self, address, method='POST', context=None, request=None):
-        request = request or gate_request('entry-gate-policy', {} if context is None else context, method=method)[0]
+    def send(self, address, method='POST', context=None, request=None, headers=None):
+        request = request or gate_request('entry-gate-policy', {} if context is None else context, method=method,
+                                          headers=headers)[0]
         with stock_imports(), patch('time.time', return_value=1000):
             return expression('entry-gate-policy', ak_client_ip=ipaddress.ip_address(address))(request)
 
@@ -1002,8 +1052,8 @@ class GuessLimitTests(unittest.TestCase):
             self.assertIs(self.send('192.0.2.1'), False)
         self.assertEqual((CACHE.rows, CACHE.calls, CACHE.reads), (rows, [], 50))
 
-    def test_thirty_at_once_claim_exactly_ten(self):
-        results, barrier = [], threading.Barrier(30)
+    def at_once(self, count=30):
+        results, barrier = [], threading.Barrier(count)
         evaluate = expression('entry-gate-policy', ak_client_ip=ipaddress.ip_address('192.0.2.1'))
 
         def one():
@@ -1011,22 +1061,69 @@ class GuessLimitTests(unittest.TestCase):
             barrier.wait()
             results.append(evaluate(request))
         with stock_imports(), patch('time.time', return_value=1000):
-            threads = [threading.Thread(target=one) for _ in range(30)]
+            threads = [threading.Thread(target=one) for _ in range(count)]
             for thread in threads:
                 thread.start()
             for thread in threads:
                 thread.join()
-        # Inside a thread the rule still finds the main process.
-        self.assertEqual((results.count(True), results.count(False), len(CACHE.rows)), (10, 20, 10))
+        return results.count(True), results.count(False), len(CACHE.rows)
 
-    def test_a_slot_lost_to_another_request_is_tried_no_further_than_the_ten(self):
-        CACHE.lost = {f'animus-lan/password-try/192.0.2.1/{n}' for n in range(9)}
-        self.assertIs(self.send('192.0.2.1'), True)
-        CACHE.lost.add('animus-lan/password-try/192.0.2.1/9')
-        CACHE.rows.clear()
-        CACHE.calls.clear()
+    def test_thirty_at_once_claim_exactly_ten(self):
+        self.assertEqual(self.at_once(), (10, 20, 10))  # inside a thread the rule still finds the main process
+
+    def test_thirty_at_once_over_expired_rows_claim_exactly_ten(self):
+        slots = [f'animus-lan/password-try/192.0.2.1/{n}' for n in range(10)]
+        for stale in (slots, slots[:5]):
+            for _ in range(5):
+                CACHE.reset()
+                CACHE.stale = set(stale)
+                CACHE.rows = {slot: 901 for slot in slots if slot not in stale}
+                valid = len(CACHE.rows)
+                self.assertEqual(self.at_once(), (10 - valid, 20 + valid, 10))
+
+    def test_the_claim_is_one_locked_step_per_connection(self):
+        self.send('192.0.2.1')
+        self.send('2001:db8::1')
+        locks = [params[0] for sql, params in DATABASE.log if 'pg_advisory_xact_lock(hashtextextended(%s, 0))' in sql]
+        self.assertEqual(locks, ['animus-lan/password-try/192.0.2.1/', 'animus-lan/password-try/2001:db8::/64/'])
+        self.assertEqual(DATABASE.log[0], ("SET LOCAL lock_timeout = '3s'", ()))
+        self.assertTrue(DATABASE.here.durable)
+        self.assertIsNone(DATABASE.here.held)  # ended with the rule, so before the password is checked
+        with DATABASE.atomic():  # another connection's lock is held: no waiting for it
+            DATABASE.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))', ['animus-lan/password-try/192.0.2.1/'])
+            other = []
+            thread = threading.Thread(target=lambda: other.append(self.send('192.0.2.2')))
+            thread.start()
+            thread.join(5)
+            self.assertEqual(other, [True])
+
+    def test_waiting_too_long_or_an_outer_transaction_refuses(self):
+        DATABASE.timeout = True
         self.assertIs(self.send('192.0.2.1'), False)
-        self.assertEqual(len(CACHE.calls), 10)
+        DATABASE.timeout = False
+        with DATABASE.atomic():
+            self.assertIs(self.send('192.0.2.1'), False)
+        self.assertEqual(CACHE.calls, [])
+
+    def test_a_claim_the_store_refuses_is_a_refusal(self):
+        CACHE.lost = {'animus-lan/password-try/192.0.2.1/0'}
+        self.assertIs(self.send('192.0.2.1'), False)
+        self.assertEqual(len(CACHE.calls), 1)
+
+    def test_a_form_from_another_website_is_refused_and_claims_nothing(self):
+        self.assertIs(self.send('192.0.2.1', headers={'Sec-Fetch-Site': 'cross-site'}), False)
+        self.assertEqual((CACHE.calls, CACHE.reads, DATABASE.log), ([], 0, []))
+        for value in ('same-origin', 'same-site', 'none'):
+            self.assertIs(self.send('192.0.2.1', headers={'Sec-Fetch-Site': value}), True)
+        self.assertEqual(len(CACHE.rows), 3)
+
+    def test_a_name_of_an_earlier_form_is_forgotten_whatever_happens_next(self):
+        for _ in range(9):
+            self.send('192.0.2.1')
+        for method, passes in (('GET', True), ('POST', True), ('POST', False)):
+            context = {'pending_user': user(None), 'pending_user_identifier': 'nobody'}
+            self.assertIs(self.send('192.0.2.1', method=method, context=context), passes)
+            self.assertFalse({'pending_user', 'pending_user_identifier'} & set(context))
 
     def test_opening_the_page_claims_nothing(self):
         for method in ('GET', 'HEAD', 'OPTIONS'):
@@ -1039,8 +1136,12 @@ class GuessLimitTests(unittest.TestCase):
         self.assertEqual(len(CACHE.rows), 3)
         source = BY_ID['entry-gate-policy']['attrs']['expression']
         first = [line.strip() for line in source.splitlines() if line.strip() and not line.strip().startswith('#')]
-        self.assertEqual(first[:2], ['try:', 'if request.http_request.method not in ("GET", "HEAD", "OPTIONS"):'])
-        for later in ('import multiprocessing', 'hub_p1_execution', 'flow_plan'):
+        self.assertEqual(first[:6], [
+            'try:', 'for key in ("pending_user", "pending_user_identifier"):',
+            'request.context["flow_plan"].context.pop(key, None)',
+            'if request.http_request.method not in ("GET", "HEAD", "OPTIONS"):',
+            'if request.http_request.headers.get("Sec-Fetch-Site") == "cross-site":', 'return False'])
+        for later in ('import multiprocessing', 'hub_p1_execution', 'plan = '):
             self.assertLess(source.index('cache.add('), source.index(later))
 
     def test_connections(self):
@@ -1076,7 +1177,7 @@ class GuessLimitTests(unittest.TestCase):
         source = BY_ID['entry-gate-policy']['attrs']['expression']
         claim = source[:source.index('import multiprocessing')]
         for name in ('username', 'uid_field', 'pending_user', 'session'):
-            self.assertNotIn(name, claim.split('try:', 1)[1])
+            self.assertNotIn(name, claim.split('if request.http_request.method', 1)[1])
         self.assertFalse([e for e in ENTRIES if 'reputation' in e['model']])
 
 
@@ -1189,6 +1290,24 @@ class AccessRollbackTests(unittest.TestCase):
         changed = {key for key, value in final_bindings(DOCUMENT, 'normal-flow').items()
                    if value != final_bindings(ACCESS_ROLLBACK_DOCUMENT, 'normal-flow')[key]}
         self.assertEqual(changed, {('totp-validation', 30)})
+
+    def test_rollback_sets_every_value_the_new_setup_sets(self):
+        def values(document):
+            """What a file sets, per object; the last entry of an object wins."""
+            found = {}
+            for entry in document['entries']:
+                if entry.get('state') != 'absent':
+                    found.setdefault((entry['model'], repr(entry['identifiers'])), {}).update(entry.get('attrs') or {})
+            return found
+        new, back = values(DOCUMENT), values(ACCESS_ROLLBACK_DOCUMENT)
+        self.assertEqual([key for key in new if key not in back and 'code-page' not in repr(key)], [])
+        for key in new.keys() & back.keys():
+            self.assertEqual(new[key].keys() - back[key].keys(), set(), key)
+        page = back['authentik_stages_identification.identificationstage', "{'name': 'animus-lan-normal-identification'}"]
+        self.assertIs(page['show_matched_user'], False)
+        notice = back['authentik_stages_deny.denystage', "{'name': 'animus-lan-normal-denied'}"]
+        self.assertEqual(notice['deny_message'], "Sign-in couldn't be completed. Go back to Alkion and tap Connect again.")
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=1)

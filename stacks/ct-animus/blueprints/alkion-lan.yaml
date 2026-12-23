@@ -130,6 +130,7 @@ entries:
   # Normal flow only: username and password on one page. The embedded password
   # stage is the one above, so the inbuilt backend still records auth_method
   # "password". The shared identification stage above (enrollment, repair) is unchanged.
+  # show_matched_user: with false, the page repeats an unknown name but not a known one.
   - model: authentik_stages_identification.identificationstage
     id: normal-identification
     identifiers: {name: animus-lan-normal-identification}
@@ -139,7 +140,7 @@ entries:
       captcha_stage: null
       webauthn_stage: null
       case_insensitive_matching: true
-      show_matched_user: false
+      show_matched_user: true
       pretend_user_exists: true
       enable_remember_me: false
       enrollment_flow: null
@@ -174,7 +175,7 @@ entries:
     id: normal-denied
     identifiers: {name: animus-lan-normal-denied}
     attrs:
-      deny_message: Sign-in couldn't be completed. Go back to Alkion and tap Connect again. After several tries, wait 15 minutes first.
+      deny_message: Sign-in couldn't be completed. Go back to where you started and try again. After several tries, wait 15 minutes first.
   - model: authentik_stages_consent.consentstage
     id: consent
     identifiers: {name: animus-lan-consent}
@@ -604,29 +605,48 @@ entries:
       execution_logging: false
       expression: |
         # Re-evaluated on every request while the username+password page is current.
-        # First, before anything else: a sent form claims one of the ten slots of its
-        # connection (an IPv4 address, an IPv6 /64). Also when it opens the session,
-        # because Authentik plans and handles the form in one request. No free slot or no
-        # usable address: refused before Authentik looks at the name or the password.
-        # cache.add is an INSERT on the primary key, so each slot has one winner; reading
-        # the ten keys first only spares lost inserts. Expiry is cut to whole seconds, so
-        # 901 keeps a slot for at least 900 s after its own use.
+        # First it forgets whom an earlier form named: after an unknown name Authentik keeps
+        # that name in the plan and shows it again, after a known one it doesn't, which
+        # would tell the two apart. Nobody is identified on this page yet, so nothing is lost.
+        # Then, before every other check: a sent form claims one of the ten slots of its
+        # connection (an IPv4 address, an IPv6 /64). Also when it opens the session, because
+        # Authentik plans and handles the form in one request. No free slot or no usable
+        # address: refused before Authentik looks at the name or the password. A form that a
+        # browser sends from another website is refused without a claim, or such a page could
+        # use up the visitor's slots.
+        # One lock per connection, for reading and claiming together: cache.add alone lets two
+        # requests take the same slot when its old row has just expired, because it deletes
+        # that row in a step of its own. The lock ends with the short transaction, before the
+        # password is checked (durable: an outer transaction is an error); waiting longer
+        # than 3 s for it is an error too, and every error refuses. Expiry is cut to whole
+        # seconds, so 901 keeps a slot for at least 900 s after its own use.
         # Then, first run: start the ceremony clock before either factor. Later runs:
         # accept only the same untouched envelope; never renew the time. Staleness is
         # refused by the login gate, which re-checks everything.
         try:
+            for key in ("pending_user", "pending_user_identifier"):
+                request.context["flow_plan"].context.pop(key, None)
             if request.http_request.method not in ("GET", "HEAD", "OPTIONS"):
+                if request.http_request.headers.get("Sec-Fetch-Site") == "cross-site":
+                    return False
                 import ipaddress
                 from django.core.cache import cache
+                from django.db import connection, transaction
                 address = ak_client_ip  # Authentik's own reading of the client address
                 if address.version == 6:
                     address = address.ipv4_mapped or ipaddress.IPv6Network((int(address) >> 64 << 64, 64))
                 if str(address) == "255.255.255.255":  # Authentik's stand-in for "unknown"
                     return False
-                slots = ["animus-lan/password-try/" + str(address) + "/" + str(slot) for slot in range(10)]
-                taken = cache.get_many(slots)
-                if not any(cache.add(slot, "claimed", 901) for slot in slots if slot not in taken):
-                    return False
+                prefix = "animus-lan/password-try/" + str(address) + "/"
+                slots = [prefix + str(slot) for slot in range(10)]
+                with transaction.atomic(durable=True):
+                    with connection.cursor() as cursor:
+                        cursor.execute("SET LOCAL lock_timeout = '3s'")
+                        cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", [prefix])
+                    taken = cache.get_many(slots)
+                    free = [slot for slot in slots if slot not in taken]
+                    if not free or not cache.add(free[0], "claimed", 901):
+                        return False
             import multiprocessing
             import re
             import time

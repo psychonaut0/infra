@@ -1,6 +1,6 @@
 # ROLLBACK of the 2026-12-23 public access setup (guess limit, code-page rule, third return
-# address). Valid ONLY from that state (blueprints/alkion-lan.yaml with the policy
-# animus-lan-code-page): it is the blueprint deployed before it (infra 153c1be, sha512
+# address, show_matched_user, refusal text; every changed value is set back below). Valid
+# ONLY from that state (blueprints/alkion-lan.yaml with the policy animus-lan-code-page): it is the blueprint deployed before it (infra 153c1be, sha512
 # e5c5d91f11a4...) plus the guarded removal of the code page's own rule and that stage
 # binding's engine mode reset to the stock "any". Re-applying it is a no-op once those are
 # gone. The rule object itself stays, unbound. It reads no environment setting: applied,
