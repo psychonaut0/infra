@@ -442,7 +442,8 @@ ssh ct-animus 'docker exec -e WHO=NAME ct-animus-auth-worker-1 ak shell -c "impo
 ```
 
 Somebody who did get in could also have made a token or connected an app. This ends all
-tokens, connected apps and open account pages, of everybody, and prints how many:
+tokens, connected apps and open account pages, of everybody. The phone's own access and all
+data stay as they are; tokens have to be made again, other apps connected again.
 
 ```sh
 /usr/local/lib/animus-backup/compose.py --profile operator run --rm migrate db revoke-access
@@ -452,10 +453,14 @@ tokens, connected apps and open account pages, of everybody, and prints how many
 ssh ct-animus /usr/local/lib/animus-backup/compose.py --profile operator run --rm migrate db revoke-access
 ```
 
+It must print one line with `api_tokens`, `app_connections` and `page_sessions`; zeros are
+fine. No such line: nothing was ended, so leave the door closed.
+
 **5. Open the door:** `/usr/local/lib/animus-door/door.py open`, or
-`ssh ct-animus /usr/local/lib/animus-door/door.py open`. Then sign in once with the new
-password. If the page says that you should wait 15 minutes, do that: it takes ten tries in
-15 minutes from one connection.
+`ssh ct-animus /usr/local/lib/animus-door/door.py open`. If you took the names away at
+Cloudflare, [put them back](#close-the-door) too. Then sign in once with the new password. If
+the page says that you should wait 15 minutes, do that: it takes ten tries in 15 minutes from
+one connection.
 
 Tried on 2026-12-23 with a throw-away copy of our login
 (`local/animus-auth:2026.8.7-class-isolation-80cd4c66c08a`), its code app and our setup.
