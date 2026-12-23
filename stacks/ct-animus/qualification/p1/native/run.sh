@@ -9,7 +9,8 @@
 #   T4_STATE=... ./run.sh native SET [SET ...]         # native.py; capture, redaction and gate
 #   T4_STATE=... ./run.sh parked SET COMMAND...        # SET parks on /signal/go around COMMAND
 #   T4_STATE=... NATIVE_PROBE=/private/probe ./run.sh probe CASE   # the compiled Dart probe
-#   T4_STATE=... NATIVE_PROBE=... ./run.sh campaign    # the recorded T4 sequence
+#   T4_STATE=... NATIVE_PROBE=... ./run.sh campaign    # the recorded T4 sequence; "done" and 0
+#                                                      # only when ../check-receipts.py agrees
 #
 # Every container runs on the harness's --internal network as uid 1000 with the actor's
 # flags: no published port, no egress, no Docker socket, only read-only mounts. The probe
@@ -50,7 +51,7 @@ digest = lambda path: hashlib.sha256(open(stack + "/" + path, "rb").read()).hexd
 base = "qualification/p1/native/"
 native = {"native_py_sha256": "native.py", "seed_native_sha256": "seed_native.py", "redact_py_sha256": "redact.py",
           "native_run_sha256": "run.sh", "wire_py_sha256": "wire.py", "probe_py_sha256": "probe.py",
-          "trace_file_sha256": "happy.trace.json"}
+          "trace_file_sha256": "happy.trace.json", "native_expected_sha256": "../expected/native.json"}
 print(json.dumps({**json.loads(up or "{}"), "native_commit": git("rev-parse", "HEAD"),
                   "native_tree_clean": git("status", "--porcelain", "--", stack) == "",
                   **{key: digest(base + path) for key, path in native.items()}}, sort_keys=True))
@@ -186,8 +187,11 @@ case "${1:-}" in
     must "$steps/26-native-reforward.json" '"outcome": {"kind": "code"}'
     python3 -I "$HERE/redact.py" trace "$HERE/happy.trace.json" "$OUT/records/reforward.json" > "$steps/26b-trace-mimic-reforward.json"
     "$0" seed-native sessions > "$steps/27-native-sessions.json"
+    provenance "$("$REDESIGN" provenance)" > "$steps/28-end.json"  # the same commit and files as at the start
     # Writes SHA256SUMS (every receipt so far) and summary.json; exits non-zero on a finding.
     python3 -I "$HERE/redact.py" summary "$OUT"
+    # Every receipt as ../expected/native.json expects it, or the campaign has failed.
+    python3 -I "$HERE/../check-receipts.py" native "$OUT" || { echo '{"campaign": "failed"}'; exit 1; }
     echo '{"campaign": "done"}' ;;
   down)
     n=$(cat "$STATE/nonce" 2>/dev/null || true)

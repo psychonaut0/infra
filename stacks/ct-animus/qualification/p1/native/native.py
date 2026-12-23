@@ -50,7 +50,7 @@ EXECUTOR = "/api/v3/flows/executor/"
 EXPECTED_SLUG = "animus-lan-normal"
 USERS_FILE = Path("/state/native-users.json")
 USERS = json.loads(USERS_FILE.read_text()) if USERS_FILE.exists() else {}
-NOTICE = ("Sign-in couldn't be completed. Go back to Alkion and tap Connect again. "
+NOTICE = ("Sign-in couldn't be completed. Go back to where you started and try again. "
           "After several tries, wait 15 minutes first.")
 
 WINDOW_SECONDS = 300.0

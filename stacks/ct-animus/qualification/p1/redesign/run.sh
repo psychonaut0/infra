@@ -19,8 +19,12 @@
 #   T4_STATE=... ./run.sh drift base|forward|rollback     # the drift check against that file
 #   T4_STATE=... ./run.sh actor SET [SET ...]             # SETS: see actor.py SCENARIOS
 #   T4_STATE=... ./run.sh parked SET COMMAND...           # SET parks on /signal/go around COMMAND
+#   T4_STATE=... ./run.sh provenance                      # commit, clean tree and file hashes, now
 #   T4_STATE=... ./run.sh down
 #   T4_STATE=... ./run.sh campaign   # the full recorded sequence, results in $T4_STATE/results
+#
+# The campaign says "done" and ends with 0 only when every receipt is what
+# ../expected/redesign.json expects (../check-receipts.py); anything else is a failure.
 #
 # The worker mounts $T4_STATE/bp read-only at /blueprints/ct-animus, the CT117 path, so
 # the instance, its context, the watcher and the explicit Apply are Authentik's own.
@@ -44,6 +48,7 @@ STATE=${T4_STATE:?private state directory required}
 [[ -d "$STATE" && ! -L "$STATE" && "$(stat -c %a "$STATE")" == 700 ]] || { echo "T4_STATE must be a private 0700 directory" >&2; exit 2; }
 LOG_DRIVER=$([[ "${T4_DEBUG_LOGS:-}" == 1 ]] && echo json-file || echo none)
 DRIFT="$STACK/ops/check-alkion-lan-drift"
+CHECK="$STACK/qualification/p1/check-receipts.py"
 PREFIX=${T4_PREFIX:-p1g}
 [[ "$PREFIX" =~ ^[a-z0-9-]{1,20}$ ]] || { echo "bad T4_PREFIX" >&2; exit 2; }
 
@@ -115,7 +120,8 @@ git = lambda *args: subprocess.run(["git", "-C", repo, *args], capture_output=Tr
 digest = lambda path: hashlib.sha256(open(stack + "/" + path, "rb").read()).hexdigest()
 files = {"blueprint_sha256": "blueprints/alkion-lan.yaml", "rollback_sha256": "rollback/alkion-lan-20261223-rollback.yaml",
          "drift_sha256": "ops/check-alkion-lan-drift", "actor_sha256": "qualification/p1/redesign/actor.py",
-         "seed_sha256": "qualification/p1/redesign/seed.py", "run_sha256": "qualification/p1/redesign/run.sh"}
+         "seed_sha256": "qualification/p1/redesign/seed.py", "run_sha256": "qualification/p1/redesign/run.sh",
+         "check_sha256": "qualification/p1/check-receipts.py", "expected_sha256": "qualification/p1/expected/redesign.json"}
 print(json.dumps({"up": True, "commit": git("rev-parse", "HEAD"),
                   "tree_clean": git("status", "--porcelain", "--", stack) == "", "auth_image_id": image, "auth_image": which,
                   **{key: digest(path) for key, path in files.items()}}, sort_keys=True))
@@ -201,6 +207,7 @@ case "${1:-}" in
     "$STATE/install.json"; rm -f "$STATE/install.json" ;;
   seed) seed "${2:?phase}" ;;
   drift) drift "${2:?blueprint}" ;;
+  provenance) provenance ;;
   actor)
     shift
     inputs=(-v "$STATE/users.json:/state/users.json:ro" -v "$STATE/signal:/signal:ro")
@@ -248,8 +255,12 @@ case "${1:-}" in
       i=$((i + 1)); tag=${step%%:*}; "$0" $step > "$out/19-$(printf %02d $i)-${tag// /-}.json"
     done
     for step in 06 12 17 23 30; do must "$out/19-$step-drift-forward.json" '"pass": true'; done
+    # A stopped campaign stops its background sets too (their containers go with `down`).
+    slow=()
+    trap 'for pid in "${slow[@]}"; do kill "$pid" 2>/dev/null || true; done' EXIT
     for set in slow-password slow-after-totp slow-on-page slow-stale slow-other-stale; do
       "$0" actor "$set" > "$out/20-$set.json" &
+      slow+=("$!")
     done
     "$0" actor main > "$out/21-main.json"
     "$0" actor negatives > "$out/22-negatives.json"
@@ -267,10 +278,18 @@ case "${1:-}" in
     "$0" seed failed-logins > "$out/30d-limit-failed-logins.json"
     i=0
     for step in "actor limit-window-fill" "seed age-slots:600:10" "actor limit-window-closed" "seed age-slots:901:3" \
-                "actor limit-window-three" "seed age-slots:901:10" "actor limit-window-open" "seed failed-logins"; do
+                "actor limit-window-three" "seed age-slots:901:10" "actor limit-window-open" \
+                "seed age-slots:901:10" "actor limit-window-burst" "seed age-slots:901:10" "actor limit-window-burst" \
+                "seed age-slots:901:5" "actor limit-window-burst" "seed failed-logins" "actor names"; do
       i=$((i + 1)); "$0" $step > "$out/30e-$(printf %02d $i)-${step//[ :]/-}.json"
     done
-    wait
+    for pid in "${slow[@]}"; do wait "$pid" || { echo '{"campaign": "stopped: a slow set failed"}'; exit 1; }; done
+    # What an admin adds beside the blueprint would be public at once: reported by name.
+    i=0
+    for step in "seed further:add" "drift forward" "seed further:remove" "drift forward"; do
+      i=$((i + 1)); "$0" $step > "$out/30f-$(printf %02d $i)-${step//[ :]/-}.json"
+    done
+    must "$out/30f-04-drift-forward.json" '"pass": true'
     # User switching: point the brand at the Alkion flow (a misconfiguration the drift
     # check must flag), run the switch, restore and check again.
     "$0" seed brand:switch-add > "$out/31-seed-brand-switch-add.json"
@@ -335,6 +354,8 @@ case "${1:-}" in
     must "$out/137-drift-reforward.json" '"pass": true'
     "$0" actor reforward account > "$out/138-actor-reforward.json"
     "$0" seed inventory > "$out/139-inventory-reforward.json"
+    provenance > "$out/140-end.json"  # the same commit and files as at the start
+    python3 -I "$CHECK" redesign "$out" || { echo '{"campaign": "failed"}'; exit 1; }
     echo '{"campaign": "done"}' ;;
   down)
     n=$(name)
@@ -343,5 +364,5 @@ case "${1:-}" in
     rm -f "$STATE/nonce" "$STATE/pg-password" "$STATE/secret-key" "$STATE/auth.env" "$STATE/pg.env" "$STATE/users.json" "$STATE/forged-login" "$STATE/forged-full" \
       "$STATE/image" "$STATE/setting"
     echo '{"down": true}' ;;
-  *) echo "usage: T4_STATE=dir $0 up|image|setting|wrong-way|install|apply|seed|drift|actor|parked|campaign|down" >&2; exit 2 ;;
+  *) echo "usage: T4_STATE=dir $0 up|image|setting|wrong-way|install|apply|seed|drift|provenance|actor|parked|campaign|down" >&2; exit 2 ;;
 esac

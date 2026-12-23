@@ -45,7 +45,8 @@ USERS = {
     "p1g-res-a": ELIGIBLE, "p1g-res-nogroup": (False, False, True, True), "p1g-across-a": ELIGIBLE,
     "p1g-across-b": ELIGIBLE, "p1g-across-c": ELIGIBLE, "p1g-across-d": ELIGIBLE,
     "pa-account": ELIGIBLE, **{"pa-limit-" + name: ELIGIBLE for name in (
-        "session", "new", "right", "eleventh", "names", "network", "ipv4", "open", "address", "peer", "window")},
+        "session", "new", "right", "eleventh", "names", "network", "ipv4", "open", "address", "peer", "window",
+        "cross", "burst")},
 }
 NORMAL = "animus-lan-normal"
 WINDOW_SLOTS = "animus-lan/password-try/2001:db8:ffff:c::/64/"  # the /64 of actor.py's WINDOW
@@ -394,6 +395,26 @@ def add_redirect(address):
     return {"return_addresses": len(provider._redirect_uris)}
 
 
+def further(variant):
+    """What an admin could add beside the blueprint: an application with an OAuth provider, a
+    provider of another kind and a source. `remove` takes them away again."""
+    from authentik.providers.oauth2.models import OAuth2Provider
+    from authentik.providers.proxy.models import ProxyProvider
+    from authentik.sources.oauth.models import OAuthSource
+    if variant == "remove":
+        for model in (Application, OAuth2Provider, ProxyProvider, OAuthSource):
+            model.objects.filter(name__startswith="pa-further-").delete()
+        return {"further": "removed"}
+    flows = {"authorization_flow": Flow.objects.get(slug="animus-lan-authorization"),
+             "invalidation_flow": Flow.objects.get(slug="default-provider-invalidation-flow")}
+    provider = OAuth2Provider.objects.create(name="pa-further-oauth", **flows)
+    ProxyProvider.objects.create(name="pa-further-proxy", external_host="http://app.example.org", **flows)
+    Application.objects.create(name="pa-further-app", slug="pa-further-app", provider=provider)
+    OAuthSource.objects.create(name="pa-further-source", slug="pa-further-source", provider_type="openidconnect",
+                               consumer_key="made-up", consumer_secret="made-up")
+    return {"further": "added"}
+
+
 def failed_logins():
     """Per made-up user of the guess limit: failed passwords Authentik recorded, i.e. looked
     at, and from how many client addresses. Then how many slots are stored in all."""
@@ -448,6 +469,8 @@ elif PHASE.startswith("add-redirect:"):
     out = add_redirect(PHASE.removeprefix("add-redirect:"))
 elif PHASE.startswith("age-slots:"):
     out = age_slots(*(int(part) for part in PHASE.removeprefix("age-slots:").split(":")))
+elif PHASE.startswith("further:"):
+    out = further(PHASE.removeprefix("further:"))
 elif PHASE == "failed-logins":
     out = failed_logins()
 elif PHASE == "redirector":

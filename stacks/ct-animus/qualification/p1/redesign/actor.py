@@ -35,7 +35,7 @@ INTERACTIVE = {"ak-stage-prompt", "ak-stage-identification", "ak-stage-password"
 # TOTP step is single-use: start every user's counter there.
 USED_STEPS = {name: int(time.time()) // 30 + 1 for name in USERS}
 NOTICES = {"Sign-in couldn't be completed. Go back to Alkion and tap Connect again.": "before-public-access",
-           "Sign-in couldn't be completed. Go back to Alkion and tap Connect again. "
+           "Sign-in couldn't be completed. Go back to where you started and try again. "
            "After several tries, wait 15 minutes first.": "current"}
 GO = Path("/signal/go")
 
@@ -91,7 +91,7 @@ class Browser:
         for cookie in cookies:
             self.jar.set_cookie(cookie)
 
-    def request(self, method, path, body=None, form=False):
+    def request(self, method, path, body=None, form=False, extra=None):
         encoded = None if body is None else (urlencode(body).encode() if form else json.dumps(body).encode())
         canonical = Request(ORIGIN + path, data=encoded, method=method)
         self.jar.add_cookie_header(canonical)
@@ -105,11 +105,13 @@ class Browser:
         csrf = next((c.value for c in self.jar if c.name == "authentik_csrf"), None)
         if csrf:
             headers["X-Authentik-CSRF"] = csrf
+        headers.update(extra or {})
         conn = http.client.HTTPConnection("auth-server", 9000, timeout=30)
         try:
             conn.request(method, path, body=encoded, headers=headers)
             response = conn.getresponse()
             self.jar.extract_cookies(response, canonical)
+            self.headers = response.getheaders()
             raw = response.read(4 * 1048576)
             ctype = (response.getheader("Content-Type") or "").split(";", 1)[0].strip()
             try:
@@ -648,11 +650,11 @@ def account_connects():
 PASSWORD_PAGE = EXECUTOR + "animus-lan-normal/?query="
 
 
-def try_password(browser, user, right=False, name=None):
+def try_password(browser, user, right=False, name=None, extra=None):
     """One sent username+password form, also as the very first request of a session."""
     status, location, _, data, _ = browser.request("POST", PASSWORD_PAGE, {
         "component": "ak-stage-identification", "uid_field": name or user,
-        "password": USERS[user]["password"] if right else secrets.token_urlsafe(12)})
+        "password": USERS[user]["password"] if right else secrets.token_urlsafe(12)}, extra=extra)
     if status == 302 and (location or "").startswith(EXECUTOR):  # accepted: the next page
         status, _, _, data, _ = browser.request("GET", location)
     component = data.get("component") if isinstance(data, dict) else None
@@ -725,6 +727,55 @@ def scenario_limit():
     # itself (here this container) as the client, so these share the ten tries of one address.
     out["address_missing_empty_broken"] = count([try_password(Browser(address), "pa-limit-peer")
                                                  for address in (False, "", "nobody") * 5])
+    # A hidden form on another website: refused, and none of the visitor's ten tries used.
+    shared = own_network()
+    out["from_another_website"] = count([try_password(Browser(shared), "pa-limit-cross", right=True,
+                                                      extra={"Sec-Fetch-Site": "cross-site"}) for _ in range(12)])
+    out["then_ten_of_our_own_page"] = count([try_password(Browser(shared), "pa-limit-cross",
+                                                          extra={"Sec-Fetch-Site": "same-origin"}) for _ in range(11)])
+    return out
+
+
+def answer(browser, method, name=None):
+    """All an onlooker sees of one answer: status, headers and body. A cookie counts with its
+    name and attributes; the time and the request's number are left out."""
+    body = None if name is None else {"component": "ak-stage-identification", "uid_field": name,
+                                      "password": secrets.token_urlsafe(12)}
+    status, _, _, _, raw = browser.request(method, PASSWORD_PAGE, body)
+    seen = []
+    for key, value in browser.headers:
+        if key.lower() in ("date", "x-authentik-id"):
+            continue
+        if key.lower() == "set-cookie":
+            parts = value.split("; ")
+            value = "; ".join([parts[0].split("=")[0]] + [p for p in parts[1:] if not p.lower().startswith("expires=")])
+        seen.append((key, value))
+    return {"status": status, "headers": sorted(seen), "body": raw.decode()}
+
+
+def scenario_names():
+    """Whoever is typed in, the answers are the same: nobody learns which names exist."""
+    typed = {"existing": "t4-owner", "unknown": "t4-nobody", "other_spelling": "T4-Owner",
+             "inactive": "t4-inactive", "no_code_app": "t4-notp"}
+    seen = {}
+    for label, name in typed.items():
+        shared = own_network()
+        b = Browser(shared)
+        seen[label] = {"page": answer(b, "GET"), "first": answer(b, "POST", name), "page_after_first": answer(b, "GET"),
+                       "later": answer(b, "POST", name)}
+        for _ in range(8):
+            answer(Browser(shared), "POST", name)
+        fresh = Browser(shared)
+        seen[label].update({"refused_same_session": answer(b, "POST", name), "refused_page_after": answer(b, "GET"),
+                            "refused_new_session": answer(fresh, "POST", name)})
+    out = {"steps": {}}
+    for step, wanted in seen["existing"].items():
+        body = json.loads(wanted["body"])
+        out["steps"][step] = {
+            "component": body.get("component"),
+            "names_the_person": any(name in json.dumps([seen[label][step][part] for part in ("headers", "body")])
+                                    for label, name in typed.items()),
+            "differs": sorted(label + ":" + part for label in seen for part in wanted if seen[label][step][part] != wanted[part])}
     return out
 
 
@@ -742,6 +793,11 @@ def scenario_limit_window_closed():
 
 def scenario_limit_window_three():
     return {"five_wrong": count([try_password(Browser(WINDOW), "pa-limit-window") for _ in range(5)])}
+
+
+def scenario_limit_window_burst():
+    """Thirty at once while old slots of the connection have ended but are still stored."""
+    return {"30_at_once": at_once([Browser(WINDOW) for _ in range(30)], "pa-limit-burst")}
 
 
 def scenario_limit_window_open():
@@ -936,7 +992,8 @@ SCENARIOS = {
     "fault-inject-code-page": code_page_fault, "fault-negate-code-page": code_page_fault,
     "account": account_connects, "limit": scenario_limit, "limit-window-fill": scenario_limit_window_fill,
     "limit-window-closed": scenario_limit_window_closed, "limit-window-three": scenario_limit_window_three,
-    "limit-window-open": scenario_limit_window_open,
+    "limit-window-open": scenario_limit_window_open, "limit-window-burst": scenario_limit_window_burst,
+    "names": scenario_names,
     "restored": scenario_restored, "rollback": scenario_rollback, "reforward": scenario_reforward,
     "single-use": scenario_single_use, "refresh": scenario_refresh,
     "across-rollback": scenario_across_rollback, "across-apply": scenario_across_apply,
