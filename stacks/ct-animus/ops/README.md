@@ -71,7 +71,9 @@ systemctl enable --now animus-stack.service
 
 Start stops any preexisting response owners first, validates holds/control/DB
 status, starts only databases, then force-recreates response owners with current
-environment. Failure drains owners and persists stop-intent. No automatic process
+environment. The databases get 200 s, the login with worker and server 420 s: after a
+power cut everything starts at once and is slow. Failure drains owners and persists
+stop-intent. No automatic process
 restart loop bypasses the gate. A crash alerts; the operator investigates before:
 
 ```sh

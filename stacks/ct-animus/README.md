@@ -604,8 +604,20 @@ systemctl daemon-reload
 /usr/local/lib/animus-door/door.py check
 ```
 
-These five files are all. The installed `bundle.py`, `compose.py` and `lifecycle.py`, the
-guard and the drift check don't change for the gate.
+These five files are the whole door. The installed `bundle.py` and `lifecycle.py`, the
+guard and the drift check don't change for it.
+
+Two files of the stack's own start did change on 2026-12-23, so that a slow login after a
+power cut isn't taken for a failed one. Install them again too:
+
+```sh
+install -m 0755 -o root -g root backup/compose.py /usr/local/lib/animus-backup/
+install -m 0644 -o root -g root ops/animus-stack.service /etc/systemd/system/
+systemctl daemon-reload
+```
+
+They count from the next start of `animus-stack.service`; nothing has to be restarted for
+them.
 
 To remove it: `close`, then
 

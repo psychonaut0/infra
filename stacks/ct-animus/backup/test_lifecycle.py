@@ -5,6 +5,7 @@ import copy
 import fcntl
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -199,6 +200,54 @@ class LifecycleTests(unittest.TestCase):
              patch.object(lifecycle, 'inventory', return_value=self.items), patch.object(lifecycle, 'database_status', side_effect=query):
             self.assertEqual(compose.boot(self.root, self.control, self.hold), 0)
         self.assertEqual(sum(isinstance(item, list) and '--force-recreate' in item for item in order), 1)
+
+    def boot_with_docker(self, *, databases=20, login=60, result=0):
+        """The real boot() and compose() over a Docker that needs so many seconds."""
+        limits = []
+        def docker(args, **options):
+            self.assertEqual(args[:2], ['docker', 'compose'])
+            owners = '--force-recreate' in args
+            limits.append(options['timeout'])
+            if not owners:
+                self.assertEqual(args[args.index('--wait-timeout') + 1], '180')
+            if (login if owners else databases) > options['timeout']:
+                raise subprocess.TimeoutExpired('docker', options['timeout'])
+            if owners and result == 0:
+                for name in lifecycle.WRITERS: self.items[name]['State']['Running'] = True
+            return subprocess.CompletedProcess(args, result if owners else 0)
+        try:
+            with patch.object(lifecycle, 'stop_owners') as stop, patch.object(compose.subprocess, 'run', side_effect=docker), \
+                 patch.object(lifecycle, 'inventory', return_value=self.items), \
+                 patch.object(lifecycle, 'database_status', return_value={'matched': True, 'state': 'open'}):
+                return compose.boot(self.root, self.control, self.hold)
+        finally:
+            self.limits, self.stops = limits, stop.call_count
+
+    def test_slow_databases_and_login_after_a_power_cut_are_not_stopped(self):
+        self.assertEqual(self.boot_with_docker(databases=180, login=300), 0)
+        self.assertEqual(self.limits, [200, 420])
+        self.assertEqual(self.stops, 1)
+        self.assertFalse(self.intent.exists())
+
+    def test_login_that_fails_or_never_gets_ready_still_latches_and_drains(self):
+        for options, error in (({'login': 500}, subprocess.TimeoutExpired), ({'result': 1}, ValueError)):
+            with self.subTest(options=options):
+                self.intent.unlink(missing_ok=True)
+                with self.assertRaises(error): self.boot_with_docker(**options)
+                self.assertEqual(self.stops, 2)
+                self.assertTrue(self.intent.exists())
+
+    def test_other_compose_commands_keep_the_short_limit(self):
+        with patch.object(compose.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)) as run:
+            compose.compose(['up'], self.root)
+        self.assertEqual(run.call_args.kwargs['timeout'], 120)
+
+    def test_start_limits_and_cleaning_up_fit_the_unit_start_deadline(self):
+        unit = (Path(__file__).parents[1] / 'ops/animus-stack.service').read_text()
+        deadline = int(re.search(r'^TimeoutStartSec=(\d+)$', unit, re.MULTILINE)[1])
+        # The list, six inspections, then update, stop and verification in parallel.
+        cleaning = 10 + 6 * 10 + 10 + (60 + 15) + 10
+        self.assertLess(compose.DATABASES_LIMIT + compose.OWNERS_LIMIT + cleaning, deadline)
 
     def test_default_compose_up_and_operator_response_start_cannot_bypass_gate(self):
         for args in (['up', '-d'], ['--profile', 'commissioning', 'up', '-d'], ['start'],

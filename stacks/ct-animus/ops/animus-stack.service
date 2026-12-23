@@ -10,7 +10,9 @@ Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/local/lib/animus-backup/compose.py boot
 ExecStop=/usr/local/lib/animus-backup/compose.py stop-response-owners
-TimeoutStartSec=600
+# Above the limits in compose.py together (200 s, 420 s) and the cleaning up after a
+# failure: ended by systemd, it would neither write stop-intent nor clean up.
+TimeoutStartSec=900
 TimeoutStopSec=600
 
 [Install]
