@@ -1,0 +1,9 @@
+[Unit]
+Description=Hourly report of Animus to the monitor at home
+After=docker.service animus-stack.service alkion-lan-drift.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /opt/stacks/ct-animus/ops/send-animus-report
+# Two halves with their retries, and the wait for a running check.
+TimeoutStartSec=15min

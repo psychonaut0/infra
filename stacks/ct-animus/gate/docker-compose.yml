@@ -1,0 +1,70 @@
+# The way in from the internet: the gate and the tunnel program. No data here.
+# Started only by door.py, which loads the tunnel's firewall rule first; never by
+# hand and never by Docker itself (restart: "no").
+name: ct-animus-gate
+x-locked: &locked
+  user: "65532:65532"
+  restart: "no"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  pids_limit: 128
+  # A name without dots is a container here or nothing. Only both lines together
+  # keep Docker from asking a name server outside while the container is gone.
+  dns_search: ["."]
+  dns_opt: ["ndots:1"]
+services:
+  gate:
+    <<: *locked
+    image: caddy:2.11.9@sha256:ba5419d52b77fc3e52d78418342ed27f009d9d36dbae790d12a5dfbbde1b4ab7
+    environment:
+      PUBLIC_DOMAIN: ${PUBLIC_DOMAIN:?the public domain is a private setting}
+      DOOR_SUBNET: ${DOOR_SUBNET:?private range of the door network required}
+      GOMEMLIMIT: 100MiB
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+    # No name server: itself, where nobody listens. Container names still work.
+    dns: [127.0.0.1]
+    networks: [stack, door]
+    mem_limit: 160m
+    memswap_limit: 160m
+    logging:
+      driver: local
+      options: {max-size: 10m, max-file: "3"}
+  tunnel:
+    <<: *locked
+    image: cloudflare/cloudflared:2026.12.2@sha256:1984c699f48667554b8249e4f4953bf3d217ec20a9f6974a3770fb79712087e4
+    command: [tunnel, --config, /etc/cloudflared/config.yml, run]
+    environment:
+      GOMEMLIMIT: 160MiB
+    volumes:
+      - ${TUNNEL_SETTINGS:?written by door.py}:/etc/cloudflared/config.yml:ro
+      - ${TUNNEL_CREDENTIALS:?private tunnel credentials required}:/etc/cloudflared/credentials.json:ro
+    # A public name server: the one at home has a private address, which the
+    # firewall rule blocks.
+    dns: ["${PUBLIC_DNS_IPV4:?public name server required}"]
+    networks: [door, out]
+    mem_limit: 256m
+    memswap_limit: 256m
+    # Its error lines hold full addresses with one-time codes. Nothing is kept.
+    logging: {driver: none}
+    depends_on: [gate]
+networks:
+  # Belongs to the guarded stack: gate, server, its commands and login.
+  stack:
+    external: true
+    name: ct-animus_gate
+  # Only the tunnel program and the gate. The machine has no address in it.
+  door:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.name: br-animus-door
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+    ipam:
+      config: [{subnet: "${DOOR_SUBNET}"}]
+  # The tunnel program's way to Cloudflare. door.py's rule hangs on this name.
+  out:
+    driver_opts:
+      com.docker.network.bridge.name: br-animus-out
+    ipam:
+      config: [{subnet: "${OUT_SUBNET:?private range of the tunnel's way out required}"}]

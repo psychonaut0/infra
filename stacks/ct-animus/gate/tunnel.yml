@@ -1,0 +1,19 @@
+# Settings of the locally managed tunnel. door.py fills in the tunnel's ID (from
+# its credentials file) and the domain, and gives the result to the container.
+# Nothing is set in Cloudflare's dashboard.
+tunnel: "@TUNNEL_ID@"
+credentials-file: /etc/cloudflared/credentials.json
+no-autoupdate: true
+# Only inside the container; door.py status asks there.
+metrics: 127.0.0.1:20241
+management-diagnostics: false
+# Error lines hold full addresses with one-time codes, and Cloudflare's account
+# can read along. Only a fatal end is written, and even that isn't kept.
+loglevel: fatal
+transport-loglevel: fatal
+ingress:
+  - hostname: "hub.@PUBLIC_DOMAIN@"
+    service: http://gate:8080
+  - hostname: "auth.@PUBLIC_DOMAIN@"
+    service: http://gate:8080
+  - service: http_status:404

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Supported operator launcher: refuse durable holds and validate external control."""
 import fcntl
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -14,6 +15,14 @@ import lifecycle
 STACK = Path('/opt/stacks/ct-animus')
 CONTROL = Path('/etc/animus-control/recovery.env')
 HOLD = Path('/var/lib/animus-backup/capture-hold.json')
+# After a power cut everything in the house starts at once. The databases' health check
+# gives up after 180 s and the login's after 390 s; an earlier end here would write
+# stop-intent for a start that was only slow. TimeoutStartSec of animus-stack.service
+# must stay above both limits and the cleaning up together.
+DATABASES_WAIT = 180
+DATABASES_LIMIT = 200
+OWNERS_LIMIT = 420
+OPERATOR = ['--profile', 'operator', 'run', '--rm', 'migrate']
 
 
 def launch(arguments, *, stack=STACK, control=CONTROL, hold=HOLD):
@@ -56,18 +65,41 @@ def locked_launch(arguments, *, stack, control, hold):
     # Long-lived response owners start only through the gate. Operator migration
     # commands remain available; initial provider bootstrap has a separate review.
     database_only = arguments == ['up', '-d', 'app-postgres', 'auth-postgres']
-    operator = arguments[:5] == ['--profile', 'operator', 'run', '--rm', 'migrate']
+    operator = arguments[:5] == OPERATOR
+    if not (database_only or operator):
+        print('Only these exact forms work: up -d app-postgres auth-postgres; ' + ' '.join(OPERATOR) + ' ...', file=sys.stderr)
     need(database_only or operator, 'only database startup and fixed operator migration service are supported')
+    if operator:
+        # Without a terminal: on one, the program's errors would go to the output unread.
+        return compose([*OPERATOR[:4], '-T', *arguments[4:]], stack, explain=True)
     return compose(arguments, stack)
 
 
-def compose(arguments, stack, *, quiet=False):
+def reason(errors):
+    """The last error of our own program in its log lines. Nothing else is ever shown."""
+    found = None
+    for line in errors.decode(errors='replace').splitlines():
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(entry, dict) and entry.get('level') == 'ERROR' and isinstance(entry.get('error'), str):
+            found = entry['error']
+    return found
+
+
+def compose(arguments, stack, *, quiet=False, limit=120, explain=False):
     environment = {key: os.environ[key] for key in ('PATH', 'HOME', 'LANG', 'TMPDIR') if key in os.environ}
     environment['COMPOSE_DISABLE_ENV_FILE'] = '1'
     result = subprocess.run(['docker', 'compose', '--project-directory', str(stack), '--env-file', str(stack / '.env'),
                              '-f', str(stack / 'docker-compose.yml'), *arguments], env=environment,
-                            stdout=subprocess.DEVNULL if quiet else None, stderr=subprocess.DEVNULL,
-                            timeout=120)
+                            stdout=subprocess.DEVNULL if quiet else None,
+                            stderr=subprocess.PIPE if explain else subprocess.DEVNULL, timeout=limit)
+    if explain and result.returncode != 0:
+        # These commands answer in fixed words. A migration passes on what the database
+        # driver says, with user and address, so its text stays hidden.
+        words = reason(result.stderr) if arguments[6:7] == ['db'] and arguments[7:8] != ['migrate'] else None
+        print('REFUSED: ' + (words or 'without a reason that can be shown; look at docker ps and check-config.py'), file=sys.stderr)
     return result.returncode
 
 
@@ -81,8 +113,8 @@ def boot(stack, control, hold, *, resume=False):
         generation = external_control(control)
         need(not lifecycle.held(lifecycle.STARTUP_HOLD), 'independent startup hold')
         need(resume or not lifecycle.held(lifecycle.STOP_INTENT), 'durable stop requested')
-        need(compose(['up', '-d', '--wait', '--wait-timeout', '90', 'app-postgres', 'auth-postgres'], stack,
-                     quiet=True) == 0, 'database startup failed')
+        need(compose(['up', '-d', '--wait', '--wait-timeout', str(DATABASES_WAIT), 'app-postgres', 'auth-postgres'],
+                     stack, quiet=True, limit=DATABASES_LIMIT) == 0, 'database startup failed')
         items = lifecycle.inventory()
         query = lambda generation: lifecycle.database_status(items, generation)
         lifecycle.gate(control, query, expected_generation=generation, allow_stop_intent=resume)
@@ -96,7 +128,7 @@ def boot(stack, control, hold, *, resume=False):
             return 0
         starting = True
         need(compose(['--profile', 'commissioning', 'up', '-d', '--force-recreate', *lifecycle.WRITERS], stack,
-                     quiet=True) == 0,
+                     quiet=True, limit=OWNERS_LIMIT) == 0,
              'response owner startup failed')
         items = lifecycle.inventory()
         lifecycle.snapshot(items)

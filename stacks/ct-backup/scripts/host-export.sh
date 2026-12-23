@@ -65,6 +65,12 @@ if command -v pct >/dev/null 2>&1 \
   animus_export private-config.tar.gz \
     pct exec "$ANIMUS_CT" -- tar -C / -czf - \
     opt/stacks/ct-animus/.env opt/stacks/ct-animus/secrets etc/animus-control
+  # The guest's own files that no repository holds. An archive of their own: if
+  # one is missing the run fails, but the settings above are safe.
+  animus_export machine-config.tar.gz \
+    pct exec "$ANIMUS_CT" -- tar -C / -czf - \
+    usr/local/libexec/animus-recovery-check etc/animus-ingress-guard/config.json \
+    etc/systemd/system/alkion-lan-drift.service etc/systemd/system/alkion-lan-drift.timer
   if [ "$animus_ok" != 1 ]; then
     echo "Animus export FAILED at $(date -Iseconds)" >&2
     exit 1

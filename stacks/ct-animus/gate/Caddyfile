@@ -1,0 +1,308 @@
+# The gate: everything the internet reaches is written in this file.
+# Cloudflare -> tunnel -> here -> the server or the login. What isn't named is
+# closed. Every rule compares the address as it was sent, before any tidying.
+{
+	admin off
+	auto_https off
+	persist_config off
+	grace_period 5s
+	servers {
+		protocols h1
+		max_header_size 64KB
+		timeouts {
+			read_header 10s
+			idle 2m
+		}
+		# Cloudflare's word for the visitor's address counts only when the tunnel
+		# program says it. See @unsure below.
+		trusted_proxies static {$DOOR_SUBNET}
+		client_ip_headers Cf-Connecting-IP
+	}
+	# One format for everything, errors included. A whole request (its address
+	# with one-time codes, its headers) never gets into a line.
+	log default {
+		output stdout
+		level INFO
+		format filter {
+			wrap json
+			fields {
+				request delete
+				resp_headers delete
+				user_id delete
+				path regexp "(?s)([?]|%3[fF]).*" ""
+			}
+		}
+	}
+}
+
+(answer) {
+	defer
+	Strict-Transport-Security "max-age=31536000"
+	-Via
+	-Server
+	-X-Powered-By
+	# These would overrule Cache-Control at Cloudflare.
+	-CDN-Cache-Control
+	-Cloudflare-CDN-Cache-Control
+	-Surrogate-Control
+	-Surrogate-Key
+}
+
+(no-copy-no-rewrite) {
+	header {
+		import answer
+		Cache-Control "no-store, no-transform"
+		-Expires
+		-Pragma
+	}
+}
+
+(no-copy) {
+	header {
+		import answer
+		Cache-Control "no-store"
+		-Expires
+		-Pragma
+	}
+}
+
+# Style, script, font and picture files: the service says how long they are kept,
+# but only for an answer that is the file.
+(files) {
+	header {
+		import answer
+	}
+	header {
+		defer
+		match status 1xx 3xx 4xx 5xx
+		Cache-Control "no-store, no-transform"
+		-Expires
+		-Pragma
+	}
+}
+
+(closed) {
+	header X-Animus-Gate closed
+	import no-copy-no-rewrite
+	respond {args[1]} {args[0]}
+}
+
+# Everything that could speak for the visitor's way here. A name with "_" is
+# read by some programs as the one with "-".
+(drop-visitor-headers) {
+	request_header -*_*
+	request_header -Forwarded
+	request_header -X-Forwarded*
+	request_header -X-Original-*
+	request_header -X-Rewrite-*
+	request_header -X-Http-Method*
+	request_header -X-Method*
+	request_header -X-Real-Ip
+	request_header -X-Client-Ip
+	request_header -X-Cluster-Client-Ip
+	request_header -X-Envoy-*
+	request_header -X-Proxyuser-Ip
+	request_header -X-Host
+	request_header -X-Url-Scheme
+	request_header -X-Scheme
+	request_header -Front-End-Https
+	request_header -True-Client-Ip
+	request_header -Client-Ip
+	request_header -Fastly-Client-Ip
+	request_header -Proxy*
+	request_header -Via
+	request_header -Cf-*
+	request_header -Cdn-Loop
+	# Firefox sends this one with every request. It speaks only for one hop.
+	request_header -Te
+	# An outpost of Authentik names the visitor's address with these two. The
+	# login page needs its other X-Authentik headers.
+	request_header -X-Authentik-Remote-Ip
+	request_header -X-Authentik-Outpost-Token
+}
+
+(to-service) {
+	# Exactly one of each, written here. The visitor's are gone by now.
+	header_up Host {args[0]}
+	header_up X-Forwarded-Host {args[0]}
+	header_up X-Forwarded-Proto https
+	header_up X-Forwarded-For {client_ip}
+	header_up -Via
+	transport http {
+		dial_timeout 3s
+		# The server itself ends an answer after 30 seconds, Cloudflare waits 125.
+		response_header_timeout 130s
+		compression off
+	}
+}
+
+:8080 {
+	log
+	log_append path {http.request.orig_uri.path}
+
+	route {
+		# 1. Only the tunnel program speaks here, with exactly one mark and one
+		# usable client address from Cloudflare. Doubled headers arrive here joined
+		# by a comma and match nothing. client_ip is that header read as an IP
+		# address; if it can't be read, it is the tunnel program's own, a private one.
+		@unsure {
+			not {
+				remote_ip {$DOOR_SUBNET}
+				not client_ip private_ranges 0.0.0.0/8 100.64.0.0/10 169.254.0.0/16 224.0.0.0/3 fe80::/10 ff00::/8 ::/128 ::ffff:0:0/96
+				expression `{http.request.proto} == 'HTTP/1.1' && {http.request.header.X-Forwarded-Proto} == 'https' && {http.request.header.Cf-Connecting-IP}.matches('^([0-9]{1,3}([.][0-9]{1,3}){3}|[0-9A-Fa-f]*:[0-9A-Fa-f]*:[0-9A-Fa-f:]*)$')`
+			}
+		}
+		handle @unsure {
+			import closed 403 "Refused at the gate"
+		}
+
+		# 2. Tricks with the connection: a changed protocol, a body without a
+		# length, header names to be dropped on the way.
+		@tricks {
+			not {
+				header !Upgrade
+				header !Transfer-Encoding
+				header !Trailer
+				expression `{http.request.header.Connection}.matches('^([Kk]eep-[Aa]live|[Cc]lose)?$')`
+			}
+		}
+		handle @tricks {
+			import closed 400 "Refused at the gate"
+		}
+
+		# 3. Which address is asked, under which name.
+		@hub expression `{http.request.hostport} == 'hub.{$PUBLIC_DOMAIN}'`
+		@auth expression `{http.request.hostport} == 'auth.{$PUBLIC_DOMAIN}'`
+
+		handle @hub {
+			@account expression `{http.request.method} == 'GET' && {http.request.orig_uri} == '/'`
+			handle @account {
+				import no-copy-no-rewrite
+				redir * /account 302
+			}
+
+			@page_files expression `{http.request.method} in ['GET', 'HEAD'] && {http.request.orig_uri}.matches('^/account/assets/[0-9a-f]{32}/[A-Za-z0-9-]+[.](css|js|ttf|woff2|svg|png)$')`
+			@pages expression `
+				({http.request.method} in ['GET', 'HEAD'] && {http.request.orig_uri}.matches('^(/account|/account/developers|/account/remove-all|/account/tokens/new|/account/tokens/[A-Za-z0-9_-]{1,64}|/account/apps/new|/account/apps/[A-Za-z0-9_-]{1,64}(/change)?|/oauth/authorize)([?][!$-~]*)?$')) ||
+				({http.request.method} == 'GET' && {http.request.orig_uri}.matches('^/account/(sign-in|callback)([?][!$-~]*)?$')) ||
+				({http.request.method} == 'POST' && {http.request.orig_uri}.matches('^(/account/sign-out|/account/remove-all|/account/tokens|/account/tokens/[A-Za-z0-9_-]{1,64}/remove|/account/apps|/account/apps/[A-Za-z0-9_-]{1,64}(/remove)?|/oauth/authorize)([?][!$-~]*)?$'))`
+			@sync expression `
+				({http.request.method} in ['GET', 'HEAD'] && {http.request.orig_uri}.matches('^/[.]well-known/alkion-sync([?][!$-~]*)?$')) ||
+				({http.request.method} == 'GET' && {http.request.orig_uri}.matches('^/alkion-sync/v1/(session|feed|listing)([?][!$-~]*)?$')) ||
+				({http.request.method} == 'POST' && {http.request.orig_uri}.matches('^/alkion-sync/v1/(fetch|push)([?][!$-~]*)?$'))`
+			@data expression `
+				({http.request.method} in ['GET', 'HEAD'] && {http.request.orig_uri}.matches('^(/healthz|/openapi[.]json)([?][!$-~]*)?$')) ||
+				({http.request.method} in ['GET', 'HEAD', 'OPTIONS'] && {http.request.orig_uri}.matches('^(/v1/me|/v1/me/changes|/v1/me/(exercises|splits|workouts|bodyweight|goals|settings)(/[A-Za-z0-9._~-]{1,64})?|/[.]well-known/oauth-(authorization-server|protected-resource))([?][!$-~]*)?$') && !{http.request.orig_uri}.matches('^[^?]*/[.][.]?([?]|$)')) ||
+				({http.request.method} in ['POST', 'OPTIONS'] && {http.request.orig_uri}.matches('^/oauth/(token|revoke)([?][!$-~]*)?$'))`
+
+			import drop-visitor-headers
+			handle @page_files {
+				import files
+				reverse_proxy http://api:8095 {
+					import to-service hub.{$PUBLIC_DOMAIN}
+				}
+			}
+			handle @pages {
+				import no-copy-no-rewrite
+				request_body {
+					max_size 64KiB
+				}
+				reverse_proxy http://api:8095 {
+					import to-service hub.{$PUBLIC_DOMAIN}
+				}
+			}
+			# The server takes 1 MiB and says so itself; the gate stops far bigger ones.
+			handle @sync {
+				import no-copy
+				request_body {
+					max_size 2MiB
+				}
+				reverse_proxy http://api:8095 {
+					import to-service hub.{$PUBLIC_DOMAIN}
+				}
+			}
+			handle @data {
+				import no-copy
+				request_body {
+					max_size 64KiB
+				}
+				reverse_proxy http://api:8095 {
+					import to-service hub.{$PUBLIC_DOMAIN}
+				}
+			}
+			handle {
+				import closed 404 "Not found"
+			}
+		}
+
+		handle @auth {
+			# "route" keeps the order as written: refuse first, then drop.
+			route {
+				# Headers that name another path or method. The login never sees them.
+				@rewriting {
+					not {
+						header !X-HTTP-Method-Override
+						header !X-HTTP-Method
+						header !X-Method-Override
+						header !X-Original-URL
+						header !X-Original-URI
+						header !X-Original-Host
+						header !X-Original-Method
+						header !X-Rewrite-URL
+						header !X-Rewrite-URI
+						header !X-Forwarded-Uri
+						header !X-Forwarded-Method
+						header !X-Forwarded-Prefix
+						header !X-Forwarded-Path
+					}
+				}
+				handle @rewriting {
+					import closed 403 "Refused at the gate"
+				}
+
+				@static expression `{http.request.method} == 'GET' && {http.request.orig_uri}.matches('^/static/dist/([A-Za-z0-9_@-][A-Za-z0-9._@-]*/)*[A-Za-z0-9_@-][A-Za-z0-9._@-]*([?][A-Za-z0-9=&._-]*)?$')`
+				@static_files expression `{http.request.method} == 'GET' && {http.request.orig_uri}.matches('^/static/dist/([A-Za-z0-9_@-][A-Za-z0-9._@-]*/)*[A-Za-z0-9_@-][A-Za-z0-9._@-]*[.](css|js|mjs|woff|woff2|ttf|otf|png|jpg|jpeg|gif|svg|webp|avif|ico)([?][A-Za-z0-9=&._-]*)?$')`
+				@signin expression `
+					({http.request.method} == 'GET' && {http.request.orig_uri}.matches('^(/application/o/authorize/|/application/o/alkion-lan/[.]well-known/openid-configuration|/if/flow/animus-lan-normal/|/api/v3/flows/executor/animus-lan-normal/|/flows/-/cancel/)([?][!$-~]*)?$')) ||
+					({http.request.method} == 'POST' && {http.request.orig_uri}.matches('^(/application/o/token/|/api/v3/flows/executor/animus-lan-normal/)([?][!$-~]*)?$'))`
+
+				import drop-visitor-headers
+				request_body {
+					max_size 1MB
+				}
+				handle @static_files {
+					import files
+					reverse_proxy http://auth-inside:9000 {
+						import to-service auth.{$PUBLIC_DOMAIN}
+					}
+				}
+				handle @static {
+					import no-copy-no-rewrite
+					reverse_proxy http://auth-inside:9000 {
+						import to-service auth.{$PUBLIC_DOMAIN}
+					}
+				}
+				handle @signin {
+					import no-copy-no-rewrite
+					reverse_proxy http://auth-inside:9000 {
+						import to-service auth.{$PUBLIC_DOMAIN}
+					}
+				}
+				handle {
+					import closed 403 "Not allowed at the gate"
+				}
+			}
+		}
+
+		handle {
+			import closed 404 "Not found"
+		}
+	}
+
+	# The service is down, or the body was too big.
+	handle_errors {
+		header X-Animus-Gate error
+		import no-copy-no-rewrite
+		respond "{err.status_code}" {err.status_code}
+	}
+}

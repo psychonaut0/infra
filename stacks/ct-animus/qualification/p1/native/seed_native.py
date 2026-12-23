@@ -23,7 +23,7 @@ ACCOUNTS = {
     # T1
     "nat-happy": ELIGIBLE, "nat-retry-pw": ELIGIBLE, "nat-retry-code": ELIGIBLE,
     "nat-nogroup": (False, True, True, False), "nat-slow": ELIGIBLE, "nat-nodevice": (True, True, False, False),
-    "nat-inactive": (True, False, True, False), "nat-rollback": ELIGIBLE, "nat-reforward": ELIGIBLE,
+    "nat-inactive": (True, False, True, False), "nat-rollback": ELIGIBLE, "nat-reforward": ELIGIBLE, "nat-limit": ELIGIBLE,
     # T4: the rest of N4, the replays and the Dart probe (one account per ceremony: a TOTP
     # step is single-use)
     "nat-admin": (True, True, True, True), "nat-deact-pw": ELIGIBLE, "nat-deact-code": ELIGIBLE,

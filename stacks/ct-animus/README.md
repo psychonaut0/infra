@@ -8,10 +8,12 @@ Use temporary HTTP `.lan` origins through the existing stock central Caddy and
 Pi-hole; existing Tailscale subnet routes can carry remote traffic. HTTP sends
 credentials/data unencrypted on the LAN. Use synthetic accounts and bytes only,
 except under the explicit owner-commissioning profile.
-Stable HTTPS names and any public ingress are deferred to a later phase.
+Public names over HTTPS come through [the door](#the-door-to-the-internet), a
+separate project that stays closed until the owner opens it.
 
 No source checkout or public image registry is needed on the CT. No Atlas,
-summary worker, purge, Redis, Docker socket, tunnel or legacy workload is included.
+summary worker, purge, Redis, Docker socket or legacy workload is included, and the
+tunnel is not part of this guarded stack.
 See the [scoped plan](../../docs/superpowers/plans/2026-10-30-ct-animus-private-hosting.md)
 and [new CT checklist](../../docs/new-ct-checklist.md).
 
@@ -21,7 +23,7 @@ Verified against upstream on 2026-10-30:
 
 | Input | Pin and reason |
 | --- | --- |
-| Authentik | Operator input `AUTH_IMAGE` plus `AUTH_IMAGE_ID`: a privately loaded `local/animus-auth:<tag>` image recorded by image ID, like the API, and never pulled. The upstream base is `2026.8.5`, OCI index `sha256:602227a86455d6772e3d16b7d852713c4f864f40df5df894abd1285bb53979a5`; which reviewed build to load is an operator decision outside this repository. |
+| Authentik | Operator input `AUTH_IMAGE` plus `AUTH_IMAGE_ID`: a privately loaded `local/animus-auth:<tag>` image recorded by image ID, like the API, and never pulled. The upstream base is `2026.8.7`, OCI index `sha256:1675a017c46ba7f4f15333aeafeeb64538c581673bcbcd36af872cdf7de4e7f7` (looked up 2026-12-23; before `2026.8.5`); which reviewed build to load is an operator decision outside this repository. |
 | PostgreSQL | `17.11-bookworm`, OCI index `sha256:839fbb5a4942a7758dd93e18b42ea5649807491a0545b5eeeb8f0b8bb11857a5`; supported patch on existing major 17, replaces rehearsal `17.6`. |
 | API | Operator supplies a private `local/animus-api:sha-<revision>` tag, exact local image ID and archive checksum from the qualified non-root production build. The configured recovery profile `alkion-sync-v1` needs an image that supports it; `native-workout-v1` is the rollback profile. |
 
@@ -50,7 +52,8 @@ accepted for rollback. Under `alkion-sync-v1` the API refuses to start without
 `HUB_ALKION_SYNC_SERVER_ID`, `HUB_ALKION_SYNC_SERVER_NAME` (from
 `ALKION_SYNC_SERVER_ID` and `ALKION_SYNC_SERVER_NAME` in `.env`),
 `HUB_ALKION_SYNC_OIDC_ISSUER` and `HUB_ALKION_SYNC_OIDC_CLIENT_ID`. Compose binds
-the last two to the `alkion-lan` provider; `check-config.py` checks the server ID
+the last two to the `alkion-lan` provider, at the old address unless
+`ALKION_SYNC_OIDC_ISSUER` names the public one; `check-config.py` checks the server ID
 and name rules and that issuer and client ID equal the registry provider.
 `native-workout-v1` ignores all four, so they stay set after a
 [rollback](ops/README.md#profile-change-and-rollback).
@@ -115,26 +118,30 @@ and build tools off the CT. No TUN or local Tailscale daemon is required.
    `openssl rand -hex 64` for the Auth secret. Never capture these outputs in
    evidence/logs. The API accepts a URL, so these passwords intentionally need no
    URL escaping. `.env` is not shell code: do not source it or export its contents.
-3. Create a private `secrets/` directory and exact OIDC registry from the example
+3. Create a private `secrets/` directory and two exact OIDC registries, one for the
+   API (`oidc-trust.json.example`; before the public address it is the same as the
+   other) and one for the operator commands (`oidc-trust.commands.json.example`),
    only after provider registration is agreed. On the CT, mode 0600 and owner
    `65532:65532` for the registry; parent directories must be traversable by that
    UID (for example 0750 with group 65532). The registry mount is read-only.
    Keep the provider's real signing keys and bootstrap/recovery credentials private.
    Separately deliver the actual privately qualified strong-auth policy as
-   `STRONG_AUTH_POLICY_FILE`, also owner `65532:65532` and mode 0600. API and
-   operator CLI must bind that SAME file read-only at
-   `/run/animus/strong-auth-policy.json` and select it with
-   `HUB_STRONG_AUTH_POLICY_FILE`. No API trust-policy content or production
-   qualification receipt is supplied by this repository; actual policy/hash/
-   not-before remain UNSET until private final P1 acceptance.
+   `STRONG_AUTH_POLICY_FILE` and, for the commands, as
+   `COMMANDS_STRONG_AUTH_POLICY_FILE`, also owner `65532:65532` and mode 0600. Each
+   binds its own file read-only at `/run/animus/strong-auth-policy.json` and selects
+   it with `HUB_STRONG_AUTH_POLICY_FILE`. The two name the provider of their own
+   registry and otherwise carry the same policy ID, start and evidence hash. No API trust-policy content or production
+   qualification receipt is supplied by this repository. At the old address both files
+   hold the placeholder; the real policy ID, start and evidence hash come with the
+   public one ([the table](#the-servers-address)).
 4. Use `python3 check-config.py` for secret-safe validation; once the images are
    loaded, use `python3 check-config.py --inspect-image`, which checks both recorded
    image IDs with `docker image inspect` (and the API's non-root user). These never print the
    rendered Compose environment. Do not paste `/usr/local/lib/animus-backup/compose.py config`, container
    inspect output, bearer tokens or provider challenge logs into public records.
-   The strong-policy checks validate only regular/private file ownership and
-   matching read-only mount/environment structure in BOTH services. They do not
-   parse policy contents or qualify authentication. Supported private API/CLI
+   The strong-policy checks validate file ownership, mounts and that both files
+   belong to their registry and to each other. They do not
+   qualify authentication. Supported private API/CLI
    policy validation and actual recent strong-owner positive/negative evidence
    remain required before grants or opening; DNS/liveness preflight cannot replace them.
 
@@ -152,6 +159,13 @@ independently held enforced recovery control at `/etc/animus-control/recovery.en
 Install the launcher before commissioning; never restore that control from a stack
 backup. Direct Docker/Compose commands remain administrator authority and bypass
 the supported hold contract.
+
+The launcher accepts only two of the forms below: starting the two databases, and the
+`migrate` container with its commands. It answers every other one, such as the first start
+of the login, with `operator launcher blocked`. On a new machine without real data, run
+those with plain `docker compose` from this folder instead (tried on a practice copy,
+2026-12-23). Once the machine is set up, the login and the API start only with
+`animus-stack.service`.
 
 Do not use an unrestricted first `/usr/local/lib/animus-backup/compose.py up -d`: it would publish login
 before an operator password was established. Keep `auth-server` stopped until the
@@ -230,7 +244,8 @@ through the supported [public flow executor](https://api.goauthentik.io/flow-exe
 using a fresh anonymous request to loopback inside that server with the canonical
 Host. The probe prints only HTTP status and a whitelisted component, never response
 headers, cookies, URLs, error messages, password/hash or challenge fields. The exact
-2026.8.5 response remains a runtime check: only documented access denial passes;
+response of the installed version remains a runtime check: only documented access
+denial passes;
 any other component/unavailable response keeps final login stopped for inspection.
 
 ```sh
@@ -307,9 +322,10 @@ instance (hidden files excepted), so only `alkion-lan.yaml` may ever live there;
 `check-config.py` enforces that. The provider
 configuration preserves the existing provider/application name, client ID/slug
 `alkion-lan`, per-provider issuer, UUID subject, ten-minute access tokens and
-existing RSA signing-certificate reference. It registers exactly two strict
-callbacks: `dev.animusstudio.alkion.dev:/oauth2redirect` and
-`http://127.0.0.1:43819/callback` (see the profile below).
+existing RSA signing-certificate reference. It registers two strict callbacks of the app,
+`dev.animusstudio.alkion.dev:/oauth2redirect` and `http://127.0.0.1:43819/callback` (see
+the profile below). With the setting `ACCOUNT_RETURN_ADDRESS` the server's own is the
+third ([return address](ops/README.md#return-address)).
 
 Application-specific `animus-lan-*` flows require password plus TOTP. Missing TOTP
 denies; submitted fields never supply proof/time. Separate controlled enrollment and
@@ -328,14 +344,20 @@ checks sit on the bindings of the stages that grant access, not on Prompt pages:
 - the **entry gate**, a re-evaluated policy on the username+password binding, starts
   the 300 s ceremony clock and binds the session envelope on the first request and
   never renews it; it refuses restored, redirected, user-switch or already
-  authenticated plans and any change of session user or login event;
+  authenticated plans and any change of session user or login event. Since 2026-12-23
+  it also limits guessing: ten sent forms per connection (an IPv6 /64 counts as one) in
+  any 15 minutes, and none that another website sends. A refused form ends in the notice
+  at once, and neither its name nor its password is looked at
+  ([details and measurements](qualification/p1/README.md#public-access-2026-12-23));
+- the **code page** is shown only when this sign-in has identified an account;
 - the **login gate**, on the User Login binding, runs in the request that logs in and
   re-checks everything the final Prompt used to (ceremony age, same subject and
   session, active non-admin normal-group account, password method, the user's own
   confirmed TOTP device, no user-switch context). Only its success path writes the
   `hub_policy_*` marker, including `hub_policy_gate`;
 - a **notice** (a re-evaluated Deny stage, explanation only) after login shows
-  "Sign-in couldn't be completed. Go back to Alkion and tap Connect again.";
+  "Sign-in couldn't be completed. Go back to where you started and try again. After
+  several tries, wait 15 minutes first.";
 - the **authorization flow has no stages**, so the authorize view issues the code in
   the same request whose application policy passed. That policy requires a fresh
   qualified login written by the login gate and bound to exactly this request, lets
@@ -391,10 +413,17 @@ the live file by itself, an edited and applied file would match itself, so the f
 sha512 must also be one of the reviewed values given with `--expect-sha512`
 (repeatable; at least one is mandatory, otherwise exit 2). Exit 0 PASS, 1 drift, 2
 could not run. It needs PyYAML on the host, or `--yaml-via <auth-worker>` to parse
-inside the Auth image. Run it at install, after any admin change, and on a schedule.
+inside the Auth image, and `--setting-from` for the two containers that read the return
+address ([the command](ops/README.md#alkion-lan-drift-check)). Run it at install, after
+any admin change, and on a schedule.
 
-Rollback chain: `rollback/alkion-lan-20261123-rollback.yaml` is valid only from the
-redesigned state. It is the blueprint deployed before (infra `c693d82`) plus guarded
+Rollback chain: `rollback/alkion-lan-20261223-rollback.yaml` comes first. It is valid
+only from the state of 2026-12-23 (guess limit, hidden code page) and restores the setup
+deployed before, on the new and on the old image. **Never put an older file straight over
+the newer state:** the code page would stay hidden and every sign-in be refused.
+
+`rollback/alkion-lan-20261123-rollback.yaml` is the step before that, valid only from the
+redesigned state of November. It is the blueprint deployed before (infra `c693d82`) plus guarded
 removal of the gate and notice bindings and the engine mode reset, and restores the
 6-page flow exactly. Install it by the same hidden-file path, then run the same pinned
 drift check (the live file now holds the rollback, whose sha512 is one of the pins). Its
@@ -413,8 +442,9 @@ The internal trusted login-event key is `hub_policy_id`; only the signed public
 claim remains `hub_authentication_policy`, with `hub_factor_time`. Original-grant
 subject/event/authentication-time association must hold; refresh retains the
 original conservative bound or loses proof and cannot acquire a later login's
-strength. The retained experimental policy ID is not an activated API trust
-policy. `STRONG_AUTH_POLICY_FILE` qualification receipt/ID/not-before remain UNSET.
+strength. The server trusts this proof only at the public address, where
+`STRONG_AUTH_POLICY_FILE` carries the real policy with its ID, evidence hash and start.
+At the old address the placeholder is there and no sign-in counts as strong.
 The custom openid mapping uses a direct blueprint reference; profile/offline_access
 use unambiguous managed mappings, preserving the native requested scopes.
 
@@ -428,14 +458,15 @@ No synthetic fixture identities or private qualification evidence belong here.
 
 After blueprint application, verify the actual provider fields and RSA/RS256 key
 from the running instance, not just a successful worker healthcheck. The exact API
-registry must select `http://auth.lan/application/o/alkion-lan/`, singleton
+registry must select `http://auth.lan/application/o/alkion-lan/` at the old address and
+`https://auth.<domain>/application/o/alkion-lan/` at the public one, singleton
 client/audience `alkion-lan`, matching discovery/JWKS and same-origin UserInfo.
 Verify discovery through the canonical host from clients and application containers.
 Do not replace the issuer with a container name or loopback URL.
 
-The explicit application policy requires the registered client, one of the two
+The explicit application policy requires the registered client, one of the
 registered callbacks and S256 PKCE; `client_type: public` alone is not that
-requirement. Authentik 2026.8.5 has no provider-level PKCE requirement field, so
+requirement. Authentik 2026.8.7 has no provider-level PKCE requirement field, so
 none is added. That policy acts at authorization only: at token exchange Authentik
 core checks the verifier against the stored S256 challenge, and no policy re-checks
 refresh. Production/device wrong/missing verifier, wrong
@@ -463,6 +494,10 @@ use its secret-safe event views and external health checks for diagnosis.
 
 ## Stock Caddy, DNS and private reachability
 
+This is the old way, inside the house. The public names don't use it. Once the phone uses
+the public address, `auth.lan` answers only on the Proxmox host. The client checks below
+then fail from everywhere else, and that is right.
+
 Use the existing CLI for each temporary `.lan` name, with private operator values:
 
 ```sh
@@ -475,13 +510,15 @@ The login name's block is now the reviewed `auth.lan` edge described under
 [owner-commissioning profile](#owner-commissioning-profile); `infra dns ls`
 reports it as raw. Never re-add it with `infra dns add`.
 
-The names in the API trust registry, Authentik base URL and clients must match
-exactly. Central Caddy forwards only to those two allowlisted ports; the Authentik
-trusted-proxy setting is only the central Caddy IP `/32`. Review existing Caddy
+At the old address the names in the API trust registry, Authentik base URL and clients
+must match exactly; for the public one see [the server's address](#the-servers-address).
+Central Caddy forwards only to those two allowlisted ports; the Authentik
+trusted-proxy setting is the central Caddy IP `/32` and the internal network with
+the gate, `GATE_SUBNET`. Review existing Caddy
 forwarding behavior and prove spoofed Host/proto/forwarding headers do not change
 the issuer or authorize a client. Do not broaden global `trusted_proxies` to make
 this work. Existing family service rules remain shared and require regression checks.
-There is no HTTPS listener/module, DNS-01 token, Cloudflare or public tunnel change.
+The `.lan` names have no HTTPS listener/module, DNS-01 token, Cloudflare or public tunnel.
 
 Containers receive the private resolver explicitly. Verify it resolves the same
 `.lan` issuer as client devices. Tailscale route acceptance does not configure DNS:
@@ -491,7 +528,7 @@ hosts entries pointing to central Caddy, or configure the local resolver to rout
 client, use an explicitly selected interface's route-only `~lan` DNS configuration;
 if it is not active, configure the actual OS resolver instead. Confirm phone DNS
 on both Wi-Fi and remote tailnet; do not assume MagicDNS or an IP route provides it.
-Record how to undo temporary hosts/resolver entries before the later HTTPS move.
+Record how to undo temporary hosts/resolver entries; the public address needs none.
 
 Run `check-private.sh` with exported `API_FQDN`, `LOGIN_FQDN`, `PROXY_IPV4`,
 `OIDC_SLUG` separately from LAN and remote clients. It uses the actual resolver,
@@ -500,6 +537,144 @@ probe using the same Docker network/resolver, since the scratch API has no shell
 Prove central Caddy reaches both upstreams, an unrelated LAN client cannot reach
 8095/9000 directly, only intended admin/backup sources reach SSH, and no database
 port is reachable. Verify off-tailnet clients cannot reach the private origins.
+
+## The door to the internet
+
+`gate/` holds a project of its own, `ct-animus-gate`, with two containers and no data:
+
+```
+Cloudflare -> tunnel (cloudflared) -> gate (Caddy) -> api, or auth-server as auth-inside
+```
+
+- **The gate** decides what the internet reaches. Every open address and its methods
+  are written in `gate/Caddyfile`; anything else, and any odd spelling, is answered by
+  the gate and never arrives. It writes the forwarding headers itself, believes only
+  Cloudflare's client address and only from the tunnel program, and logs path and
+  result, never the part after the `?`.
+- **The tunnel program** reaches the gate, Cloudflare's tunnel servers and one public
+  name server. The firewall rule in `gate/door.py`, a table of its own next to the
+  guard in [`network/`](network/README.md), drops everything else, this machine and
+  the home network included. Its output isn't kept.
+- **Neither has a port on this machine.** `ct-animus_gate` belongs to this stack and
+  joins gate, API, operator commands and login. Only there is the login called
+  `auth-inside`. While the gate runs, that network can't be changed: close the door
+  before a change of `GATE_SUBNET`.
+
+### Open, close, look
+
+```sh
+/usr/local/lib/animus-door/door.py close    # also after a restart
+/usr/local/lib/animus-door/door.py open     # also after a restart
+/usr/local/lib/animus-door/door.py status   # one line; exit code 0 open, 3 closed, 1 neither
+```
+
+From another computer: `ssh ct-animus /usr/local/lib/animus-door/door.py close`. From a
+phone, away from home, the two names are taken away at Cloudflare instead:
+[which way when](ops/README.md#close-the-door).
+
+`close` needs neither Cloudflare nor working settings, and goes on when a step fails or
+hangs. First the firewall blocks the tunnel program completely, which works without
+Docker and cuts existing connections. Then the unit goes off and both containers are
+removed. It says CLOSED only after it has looked; otherwise NOT CONFIRMED CLOSED with
+the reason and exit code 1, and then run it again when the reason is gone. In the worst
+case this takes about four minutes. The block stays until `open` or a restart, and while
+it is there the unit starts nothing. The other public services aren't touched.
+
+`open` checks the settings, then starts `animus-door.service`: first the rule, then the
+containers. An open door takes changed settings along. The unit looks at rule and
+containers every ten seconds. If one is missing it takes everything down and tries again
+after twenty seconds, for example while there is no internet; a missing rule it loads
+again at once. The same after a failed first start: `open` then says what is wrong, and
+the unit keeps trying until `close`. Never start the project with Compose by hand: the
+rule would be missing.
+
+### Private files
+
+All in `secrets/`, which the nightly copy takes completely.
+
+| File | What | Owner, mode |
+| --- | --- | --- |
+| `gate.env` | domain, two private ranges outside the home network's, public name server (`gate/gate.env.example`) | `root`, 0600 |
+| `tunnel-credentials.json` | the tunnel's credentials file from Cloudflare | `65532:65532`, 0600 |
+| `oidc-trust.json`, `strong-auth-policy.json` | the server's provider and policy | `65532:65532`, 0600 |
+| `oidc-trust.commands.json`, `strong-auth-policy.commands.json` | the operator commands' provider and policy, always the old address | `65532:65532`, 0600 |
+
+Create the tunnel as a locally managed one, with nothing set for it in Cloudflare's
+dashboard. `door.py` writes its settings from `gate/tunnel.yml`, the domain and the ID in
+the credentials file to `/run/animus-door/tunnel.yml` at each start.
+
+### Install or change
+
+The start tools and rules run from copies that belong to root, so a new copy of this
+folder changes nothing that the internet reaches until they are installed:
+
+```sh
+install -d -m 0755 /usr/local/lib/animus-door
+install -m 0755 gate/door.py /usr/local/lib/animus-door/
+install -m 0644 gate/docker-compose.yml gate/Caddyfile gate/tunnel.yml /usr/local/lib/animus-door/
+install -m 0644 gate/animus-door.service /etc/systemd/system/
+systemctl daemon-reload
+/usr/local/lib/animus-door/door.py check
+```
+
+These five files are the whole door. The installed `bundle.py` and `lifecycle.py`, the
+guard and the drift check don't change for it.
+
+Two files of the stack's own start did change on 2026-12-23, so that a slow login after a
+power cut isn't taken for a failed one. Install them again too:
+
+```sh
+install -m 0755 -o root -g root backup/compose.py /usr/local/lib/animus-backup/
+install -m 0644 -o root -g root ops/animus-stack.service /etc/systemd/system/
+systemctl daemon-reload
+```
+
+They count from the next start of `animus-stack.service`; nothing has to be restarted for
+them.
+
+To remove it: `close`, then
+
+```sh
+rm -r /etc/systemd/system/animus-door.service /usr/local/lib/animus-door /run/animus-door
+systemctl daemon-reload
+docker network rm ct-animus-gate_door ct-animus-gate_out
+nft delete table inet animus_tunnel
+```
+
+### The server's address
+
+`.env` and the files in `secrets/` say where the server lives. `check-config.py` accepts
+the old address, or the public one with everything that belongs to it, and refuses every
+mixture:
+
+| | Old address | Public address |
+| --- | --- | --- |
+| `HUB_PUBLIC_ORIGIN`, `ALKION_SYNC_OIDC_ISSUER` | absent | set |
+| `ACCOUNT_RETURN_ADDRESS` | absent, or set early for the login's setup | set |
+| server's registry and policy | `http://auth.lan/…` | `https://auth.<domain>/…`, with `identity_issuer` and `connect_to` |
+| commands' registry and policy | the same as the server's | still `http://auth.lan/…` |
+| strong policy | the placeholder in both | the real one in both |
+
+`HUB_OIDC_PRIVATE_HTTP_ORIGIN` keeps `http://auth.lan` in both cases, because people are
+recorded under that name. An extra setting of a provider is left out, never empty: the
+server refuses to start with an empty one. After a change of `ACCOUNT_RETURN_ADDRESS` the
+login's setup is applied once by hand, and the drift check shows the result.
+
+### Checks
+
+```sh
+python3 check-config.py --self-test
+gate/check-all.sh
+```
+
+The second runs the real gate, tunnel program and login in throw-away containers: every
+open address, more than two hundred closed ones, forged headers, two requests in one, the
+logs, the firewall rule with real packets, names that must not be asked outside. No root
+and no Cloudflare. What it can't show: the tunnel's connection, what Cloudflare changes on
+the way, and the rule on the real bridges.
+
+When a version changes, change its digest in `gate/docker-compose.yml` and run the checks
+before installing it.
 
 ## Owner-commissioning profile
 
@@ -513,23 +688,24 @@ source changes. Selecting the profile is a separate, owner-approved operator ste
   exact string removes the `animus-lan-issuance-closed` application binding. Any
   other scalar value, or no key, closes it again on the next apply; malformed
   values (a list or object) fail the apply. Closing stops new authorizations
-  only. In 2026.8.5 the authorization-code and refresh-token grants never
+  only. In 2026.8.7 the authorization-code and refresh-token grants never
   evaluate application policies, so unredeemed codes and issued refresh tokens
   survive it (Alkion requests `offline_access`; refresh tokens keep the default
   30 days). The kill path is the operator deleting the user's authorization
   codes, access and refresh tokens and sessions, and deactivating the user.
 - **What it opens.** Only the `alkion-lan` public client: authorization code with
-  a 43-character S256 challenge and exactly two strict redirects, the Android Dev
-  callback and `http://127.0.0.1:43819/callback`. Port 43819 is Alkion's
-  documented Linux loopback callback; the private owner-token helper and the
+  a 43-character S256 challenge and strict redirects only: the Android Dev callback,
+  `http://127.0.0.1:43819/callback` and, with `ACCOUNT_RETURN_ADDRESS`, the server's own
+  page. Port 43819 is Alkion's
+  documented Linux loopback callback; [`ops/owner-token.py`](backup/README.md#restore-from-the-nightly-copy) and the
   future Linux client share it. It is a fixed port, with no range or pattern, and
   a listener that cannot bind it fails. The password+TOTP login, the
   authorization flow and every other blueprint object are unchanged. Enrollment
   eligibility stays empty, no recovery flow is bound and nothing is seeded.
   Impersonation is a tenant setting that blueprints cannot manage. Disable it
   under System → Settings; the edge also refuses the impersonation action.
-- **Operator CLI provider path.** `migrate` joins `egress` with the private
-  resolver, exactly like `api`, because grant preparation and owner-token
+- **Operator CLI provider path.** `migrate` joins `egress` and `gate` with the
+  private resolver, exactly like `api`, because grant preparation and owner-token
   commands verify the token online. It still depends only on `app-postgres`, so
   `db migrate` never starts Auth. The databases stay internal-only, and
   `check-config.py` asserts this topology.
@@ -584,7 +760,8 @@ do not let fresh init scripts invent replacement role passwords or provider keys
 Perform forward migrations deliberately. A DB downgrade/image rollback is not a
 recovery plan after schema changes; restore a compatible full bundle in isolation.
 Keep restoration closed if any identity, receipt, generation or client reconciliation
-prerequisite is missing. No restore automation is supplied by this configuration.
+prerequisite is missing. No restore automation is supplied by this configuration. This is about the coherent
+backup; what is used today is the [nightly copy](backup/README.md#restore-from-the-nightly-copy).
 
 Checklist exceptions/pending work: API external health probes as above; Portainer
 agent deferred (no management Docker socket or port 9001); onboot was enabled by the

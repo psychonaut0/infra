@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+"""The hourly report of this machine to the monitor at home.
+
+It has two halves, an entry of the monitor each, so that one trouble doesn't hide the
+other: fewer than ten failed sign-ins of the last hour in the login's database; and the
+last run of the daily setup check passed and is younger than 26 hours. Anything it can't
+find out is bad. The reason is a few fixed words: never a name, an address or a token.
+The second entry also waits for the report: it is sent last, and only when the first was
+taken, so a missing report is that entry's alarm, and one alarm.
+
+Run as root on the CT by animus-report.timer. It only reads: the login's database through
+`docker exec` and `psql` in a read-only transaction, the check's result from systemd.
+
+Exit 0: the monitor took both halves, good or bad. 1: it didn't. 2: broken settings.
+"""
+import argparse
+import http.client
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+SETTINGS = Path("/opt/stacks/ct-animus/secrets/report.env")
+DB_CONTAINER = "ct-animus-auth-postgres-1"
+CHECK_UNIT = "alkion-lan-drift.service"
+# The monitor's keys of its two entries: "Animus failed sign-ins", then "Animus report
+# and setup check", the one that waits for the report.
+SIGN_INS_ENTRY = "important_animus-failed-sign-ins"
+CHECK_ENTRY = "important_animus-report-and-setup-check"
+TOO_MANY = 10
+CHECK_MAX_AGE = 26 * 3600
+# So long after a start of the machine, a check that has not run yet is no failure.
+JUST_STARTED = 600
+# Waits for a check that is running, and between the tries to reach the monitor.
+RUNNING_WAITS = (10,) * 6
+SEND_WAITS = (20, 60, 120)
+
+# Wrong passwords and codes are events. A name no account has leaves none on a page that
+# asks name and password together, only a row in the reputation table: one for each name
+# as typed and address. A further try leaves its `updated` alone, so it is the first try.
+QUERY = """BEGIN READ ONLY;
+SELECT (SELECT count(*) FROM public.authentik_events_event
+         WHERE action = 'login_failed' AND created > now() - interval '1 hour')
+     + (SELECT count(*) FROM public.authentik_policies_reputation_reputation r
+         WHERE r.updated > now() - interval '1 hour' AND NOT EXISTS
+               (SELECT 1 FROM public.authentik_core_user u WHERE upper(u.username) = upper(r.identifier)));
+ROLLBACK;
+"""
+
+
+class BadSettings(Exception):
+    """Fixed words; never a value."""
+
+
+def read_settings(path, owner=0):
+    """(address, token) from the private file: two lines, root's alone."""
+    try:
+        status = path.lstat()
+        if not stat.S_ISREG(status.st_mode):
+            raise BadSettings("the settings file is no plain file")
+        if stat.S_IMODE(status.st_mode) & 0o177 or status.st_uid != owner:
+            raise BadSettings("the settings file must belong to root with mode 0600")
+        lines = path.read_text(encoding="ascii").splitlines()
+    except (OSError, UnicodeDecodeError):
+        raise BadSettings("the settings file can't be read") from None
+    values = {}
+    for line in lines:
+        if line.strip() and not line.lstrip().startswith("#"):
+            key, separator, value = line.partition("=")
+            if not separator or key in values:
+                raise BadSettings("the settings file has a broken or doubled line")
+            values[key] = value.strip()
+    if set(values) != {"MONITOR_URL", "REPORT_TOKEN"}:
+        raise BadSettings("the settings file must have exactly MONITOR_URL and REPORT_TOKEN")
+    if not re.fullmatch(r"https?://[A-Za-z0-9.-]{1,200}(:[0-9]{1,5})?", values["MONITOR_URL"]):
+        raise BadSettings("MONITOR_URL must be the monitor's address without a path")
+    if not re.fullmatch(r"[A-Za-z0-9._~+/=-]{32,200}", values["REPORT_TOKEN"]):
+        raise BadSettings("REPORT_TOKEN must be at least 32 letters and digits")
+    return values["MONITOR_URL"], values["REPORT_TOKEN"]
+
+
+def output_of(command, runner, text=None):
+    """What a command printed, or None if it couldn't be run or failed."""
+    try:
+        result = runner(command, input=text, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
+        return None
+    return result.stdout if result.returncode == 0 else None
+
+
+def failed_sign_ins(container, runner):
+    """A reason why the report is bad, or None."""
+    printed = output_of(["docker", "exec", "-i", "-e",
+                         "PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout=20000", container,
+                         "psql", "-X", "-q", "-At", "-v", "ON_ERROR_STOP=1", "-U", "authentik", "-d", "authentik",
+                         "-f", "-"], runner, QUERY)
+    if printed is None or not re.fullmatch(r"[0-9]{1,18}", printed.strip()):
+        return "the login's event list can't be read"
+    return "too many failed sign-ins" if int(printed.strip()) >= TOO_MANY else None
+
+
+def read_uptime(path=Path("/proc/uptime")):
+    """Seconds since the machine started; without an answer, long ago."""
+    try:
+        return float(path.read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return float("inf")
+
+
+def setup_check(runner, now, sleep, uptime):
+    """A reason why the report is bad, or None, from the last run of the daily check."""
+    command = ["systemctl", "show", CHECK_UNIT, "--timestamp=unix", "--property=LoadState", "--property=ActiveState",
+               "--property=SubState", "--property=Result", "--property=ExecMainStatus",
+               "--property=ExecMainExitTimestamp"]
+    waits = list(RUNNING_WAITS)
+    while True:
+        printed = output_of(command, runner)
+        if printed is None:
+            return "the setup check can't be asked"
+        unit = dict(line.partition("=")[::2] for line in printed.splitlines())
+        if unit.get("LoadState") != "loaded":
+            return "the setup check is unknown"
+        state = unit.get("ActiveState")
+        if not (state in ("activating", "deactivating", "reloading")
+                or (state == "active" and unit.get("SubState") != "exited")):
+            break
+        if not waits:
+            return "the setup check is still running"
+        sleep(waits.pop(0))
+    if unit.get("Result") != "success" or unit.get("ExecMainStatus") != "0":
+        return "the setup check failed"
+    ended = re.fullmatch(r"@([0-9]{1,12})(\.[0-9]+)?", unit.get("ExecMainExitTimestamp", ""))
+    if not ended or int(ended[1]) == 0:
+        return None if uptime() < JUST_STARTED else "the setup check has not run"
+    return "the setup check is older than 26 hours" if now() - int(ended[1]) >= CHECK_MAX_AGE else None
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect would carry the token somewhere else."""
+
+    def redirect_request(self, *args):
+        return None
+
+
+def send(url, token, reason, sleep):
+    """True once the monitor has taken this half; else the last answer in fixed words."""
+    query = {"success": "false" if reason else "true"}
+    if reason:
+        query["error"] = reason
+    request = urllib.request.Request(f"{url}?{urllib.parse.urlencode(query)}", data=b"", method="POST",
+                                     headers={"Authorization": f"Bearer {token}"})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
+    waits = list(SEND_WAITS)
+    while True:
+        try:
+            with opener.open(request, timeout=10) as answer:
+                if answer.status == 200:
+                    return True
+                problem = f"HTTP {answer.status}"
+        except urllib.error.HTTPError as error:
+            problem = f"HTTP {error.code}"
+            error.close()
+        except (OSError, http.client.HTTPException, ValueError):
+            problem = "no answer"
+        if not waits:
+            return problem
+        sleep(waits.pop(0))
+
+
+def main(argv=None, runner=subprocess.run, now=time.time, sleep=time.sleep, owner=0, out=sys.stdout,
+         uptime=read_uptime):
+    parser = argparse.ArgumentParser(description="Send this machine's hourly report to the monitor at home.")
+    parser.add_argument("--settings", type=Path, default=SETTINGS, help="the private file with address and token")
+    parser.add_argument("--db-container", default=DB_CONTAINER, help="the Auth PostgreSQL container")
+    args = parser.parse_args(argv)
+    try:
+        url, token = read_settings(args.settings, owner)
+    except BadSettings as error:
+        print(f"report not sent: {error}", file=out)
+        return 2
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", args.db_container):
+        print("report not sent: invalid container name", file=out)
+        return 2
+    sign_ins = failed_sign_ins(args.db_container, runner)
+    check = setup_check(runner, now, sleep, uptime)
+    said = ", ".join(f"{half} {f'bad ({reason})' if reason else 'good'}"
+                     for half, reason in (("sign-ins", sign_ins), ("setup check", check)))
+    for entry, reason in ((SIGN_INS_ENTRY, sign_ins), (CHECK_ENTRY, check)):
+        delivered = send(f"{url}/api/v1/endpoints/{entry}/external", token, reason, sleep)
+        if delivered is not True:
+            print(f"report not delivered: {said}; the monitor gave {delivered}", file=out)
+            return 1
+    print(f"report sent: {said}", file=out)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

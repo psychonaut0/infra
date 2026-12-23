@@ -1,5 +1,7 @@
 #!/bin/bash
 # Run separately from an approved LAN/remote tailnet client and container netns.
+# It checks the old, private address, which the operator commands keep. Once the
+# phone uses the public one, auth.lan answers only on the Proxmox host.
 # No tokens, response bodies, or HTTP debug logs are printed. LAN HTTP is unencrypted.
 set -euo pipefail
 for key in API_FQDN LOGIN_FQDN PROXY_IPV4 OIDC_SLUG; do

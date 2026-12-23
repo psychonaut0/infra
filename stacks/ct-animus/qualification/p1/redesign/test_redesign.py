@@ -14,7 +14,7 @@ import yaml
 HERE = Path(__file__).resolve().parent
 STACK = HERE.parents[2]
 CANDIDATE = STACK / 'blueprints' / 'alkion-lan.yaml'
-ROLLBACK = STACK / 'rollback' / 'alkion-lan-20261123-rollback.yaml'
+ROLLBACK = STACK / 'rollback' / 'alkion-lan-20261223-rollback.yaml'
 
 
 class Tag:
@@ -32,7 +32,7 @@ class Loader(yaml.SafeLoader):
     pass
 
 
-for _tag in ('!KeyOf', '!Find', '!Context', '!AtIndex', '!If', '!Condition'):
+for _tag in ('!KeyOf', '!Find', '!Context', '!AtIndex', '!If', '!Condition', '!Env'):
     Loader.add_constructor(_tag, lambda loader, node, tag=_tag: Tag(
         tag, loader.construct_scalar(node) if isinstance(node, yaml.ScalarNode)
         else loader.construct_sequence(node, deep=True)))
@@ -62,10 +62,9 @@ class CandidateShape(unittest.TestCase):
         present = flow_bindings('normal-flow')
         self.assertEqual(sorted(present), [(10, 'normal-identification'), (30, 'totp-validation'),
                                            (50, 'login'), (60, 'normal-denied')])
-        for key in ((10, 'normal-identification'), (50, 'login'), (60, 'normal-denied')):
+        for key in present:
             self.assertEqual(present[key]['attrs'], {'evaluate_on_plan': False, 're_evaluate_policies': True,
                                                      'invalid_response_action': 'retry', 'policy_engine_mode': 'all'})
-        self.assertEqual(present[30, 'totp-validation']['attrs']['re_evaluate_policies'], False)
 
     def test_removed_bindings_are_guarded(self):
         for flow, keys in (('normal-flow', {(0, 'normal-entry'), (40, 'normal-final'), (10, 'identification'), (20, 'password')}),
@@ -87,6 +86,12 @@ class CandidateShape(unittest.TestCase):
             self.assertEqual(len(bindings), 1)
             self.assertEqual(bindings[0]['identifiers']['policy'], Tag('!KeyOf', policy))
             self.assertEqual(bindings[0]['attrs'], {'negate': False, 'failure_result': False, 'enabled': True, 'timeout': 30})
+
+    def test_code_page_rule_is_a_convenience_that_fails_to_showing_the_page(self):
+        bindings = policy_bindings('normal-code-binding')
+        self.assertEqual(len(bindings), 1)
+        self.assertEqual(bindings[0]['identifiers']['policy'], Tag('!KeyOf', 'code-page-policy'))
+        self.assertEqual(bindings[0]['attrs'], {'negate': False, 'failure_result': True, 'enabled': True, 'timeout': 30})
 
     def test_gates_fail_to_false_and_run_only_in_process(self):
         for name, stage, order in (('animus-lan-entry-gate', 'animus-lan-normal-identification', 10),
@@ -137,14 +142,14 @@ class CandidateShape(unittest.TestCase):
             self.assertIn(stage, BY_ID)
 
     def test_rollback_is_deployed_blueprint_plus_guarded_removals(self):
-        deployed = subprocess.run(['git', '-C', str(HERE), 'show', 'c693d82:stacks/ct-animus/blueprints/alkion-lan.yaml'],
+        deployed = subprocess.run(['git', '-C', str(HERE), 'show', '153c1be:stacks/ct-animus/blueprints/alkion-lan.yaml'],
                                   capture_output=True, text=True, check=True).stdout
         rollback = ROLLBACK.read_text()
         added = [line for line in rollback.splitlines() if line not in deployed.splitlines()]
         removed = [line for line in deployed.splitlines() if line not in rollback.splitlines()]
         self.assertEqual(removed, [])
         for line in added:
-            self.assertTrue(line.startswith('#') or line.strip().startswith(('- model:', 'state: absent', 'conditions:', '- !Find', 'identifiers:', 'id: rb-', 'attrs: {policy_engine_mode: any}')), line)
+            self.assertTrue(line.strip().startswith(('#', '- model:', 'state: absent', 'conditions:', '- !Find', 'identifiers:', 'id: rb-', 'attrs: {policy_engine_mode: any}')), line)
 
 
 if __name__ == '__main__':
