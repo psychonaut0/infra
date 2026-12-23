@@ -12,6 +12,8 @@ the live database with values DERIVED FROM THE BLUEPRINT FILE (never a hand-copi
   - the exact policy-binding set and attributes (enabled, negate, failure_result, timeout,
     order, no group/user/expiry) on those flows, their stage bindings and the application;
   - the application's engine mode, its provider's client and flows;
+  - the provider's exact list of return addresses, with the one of the setting
+    ANIMUS_ACCOUNT_RETURN_ADDRESS (see below) when it is set, and no other;
   - the sha256 of every expression policy and scope mapping the file declares;
   - no brand flow pointing at a flow the file declares, and a brand authentication flow
     always set (unset falls back to the first authentication flow by slug, an Alkion flow);
@@ -25,16 +27,22 @@ the live database with values DERIVED FROM THE BLUEPRINT FILE (never a hand-copi
 
 Every query runs in one PostgreSQL session with default_transaction_read_only=on and
 inside BEGIN READ ONLY, through `docker exec` into the Auth database container as the
-authentik role over the local socket: no password is read or needed. Output names flows,
-stages, policies and attributes only; it never prints secrets, hashes or record values.
+authentik role over the local socket: no password is read or needed. The one setting is
+read in the containers given with --setting-from (the auth server and the worker), because
+the server's rules and the worker's apply both read it there; no other variable is read.
+Output names flows, stages, policies and attributes only; it never prints secrets, hashes,
+addresses or record values.
 Exit 0: no drift. Exit 1: drift (each difference listed). Exit 2: the check could not run.
 
 On CT117 (root), from the stack directory, with the reviewed values from the
 qualification README (forward and rollback, so the check stays meaningful after a rollback):
   ops/check-alkion-lan-drift --db-container "$(docker compose ps -q auth-postgres)" \
+      --setting-from "$(docker compose ps -q auth-server)" \
+      --setting-from "$(docker compose ps -q auth-worker)" \
       --expect-sha512 FORWARD_SHA512 --expect-sha512 ROLLBACK_SHA512
 """
 import argparse
+from collections import Counter
 import hashlib
 import json
 from pathlib import Path
@@ -53,6 +61,9 @@ BRAND_FLOWS = ("flow_authentication", "flow_user_switch", "flow_invalidation", "
                "flow_user_settings", "flow_device_code", "flow_lockdown", "flow_request")
 TAGS = ("!KeyOf", "!Find", "!Context", "!AtIndex", "!If", "!Condition", "!Format", "!Env", "!Enumerate",
         "!Value", "!Index", "!ParseJSON", "!File")
+SETTING = "ANIMUS_ACCOUNT_RETURN_ADDRESS"
+# The same pattern as in the rules animus-lan-pkce and animus-lan-authorization-entry.
+RETURN_ADDRESS = re.compile(r"https://[a-z0-9.-]+(:[0-9]{1,5})?/account/callback")
 SAFE = re.compile(r"[A-Za-z0-9_.:/ -]{1,200}")
 
 
@@ -126,18 +137,42 @@ def load_blueprint(text, yaml_via=None, runner=subprocess.run):
     return yaml.load(text, Loader=Loader)
 
 
-def resolve(value, context):
-    """Authentik 2026.8.5 !Context / !AtIndex semantics (blueprints/v1/common.py), as used by
-    the issuance switch. Any other tag in a state is unsupported here."""
+def resolve(value, context, setting=None):
+    """Authentik 2026.8.7 !Context / !AtIndex / !If / !Env semantics (blueprints/v1/common.py),
+    as used by the issuance switch and the provider's return addresses. Any other tag, and
+    any other environment variable, is unsupported here."""
+    if isinstance(value, list):
+        return [resolve(item, context, setting) for item in value]
+    if isinstance(value, dict):
+        return {key: resolve(item, context, setting) for key, item in value.items()}
     if not isinstance(value, Tag):
         return value
+    if value.name == "!Env" and value.value == SETTING:
+        return setting or None
+    if value.name == "!If" and isinstance(value.value, list) and len(value.value) == 3:
+        condition, when_true, when_false = value.value
+        return resolve(when_true if resolve(condition, context, setting) else when_false, context, setting)
     if value.name == "!Context":
         key, default = value.value if isinstance(value.value, list) else (value.value, None)
         return context.get(key, default)
     if value.name == "!AtIndex":
-        obj, attribute, default = (resolve(part, context) for part in value.value)
+        obj, attribute, default = (resolve(part, context, setting) for part in value.value)
         return obj[attribute] if attribute in obj else default
-    raise DriftError("unsupported tag in an entry state")
+    raise DriftError("unsupported tag in the blueprint")
+
+
+def reads_setting(value):
+    """Whether the blueprint reads the return address from the environment."""
+    if isinstance(value, Tag):
+        return value.name == "!Env" or reads_setting(value.value)
+    if isinstance(value, dict):
+        return any(reads_setting(item) for item in value.values())
+    return isinstance(value, list) and any(reads_setting(item) for item in value)
+
+
+def return_addresses(rows):
+    """(matching mode, type, address) of each entry, as the provider stores them."""
+    return [(row["matching_mode"], row["redirect_uri_type"], row["url"]) for row in rows]
 
 
 def stored_hash(expression):
@@ -146,8 +181,9 @@ def stored_hash(expression):
     return hashlib.sha256(expression.strip().encode()).hexdigest()
 
 
-def expected_state(document, instance_context=PROFILE):
-    """The configuration a successful apply of `document` with `instance_context` leaves."""
+def expected_state(document, instance_context=PROFILE, setting=None):
+    """The configuration a successful apply of `document` with `instance_context`, and with
+    `setting` as the worker's ANIMUS_ACCOUNT_RETURN_ADDRESS, leaves."""
     context = {**(document.get("context") or {}), **instance_context}
     ids = {}
     flows, stage_bindings, policy_bindings, applications, providers = {}, {}, {}, {}, {}
@@ -202,7 +238,8 @@ def expected_state(document, instance_context=PROFILE):
                 providers[identifiers["name"]] = {
                     "client_id": attrs["client_id"],
                     "authentication_flow": ref(attrs["authentication_flow"], "flow"),
-                    "authorization_flow": ref(attrs["authorization_flow"], "flow")}
+                    "authorization_flow": ref(attrs["authorization_flow"], "flow"),
+                    "return_addresses": return_addresses(resolve(attrs["redirect_uris"], context, setting))}
         elif model == "authentik_core.application":
             key = ("app", identifiers["slug"])
             if present:
@@ -284,7 +321,8 @@ SELECT json_build_object(
                       LEFT JOIN authentik_policies_policy p ON p.policy_uuid = pb.policy_id),
   'applications', (SELECT coalesce(json_agg(json_build_array(app.slug, app.policy_engine_mode, o.client_id,
                    (SELECT slug FROM authentik_flows_flow WHERE flow_uuid = c.authentication_flow_id),
-                   (SELECT slug FROM authentik_flows_flow WHERE flow_uuid = c.authorization_flow_id), c.name)), '[]')
+                   (SELECT slug FROM authentik_flows_flow WHERE flow_uuid = c.authorization_flow_id), c.name,
+                   o._redirect_uris)), '[]')
                    FROM app LEFT JOIN authentik_core_provider c ON c.id = app.provider_id
                    LEFT JOIN authentik_providers_oauth2_oauth2provider o ON o.provider_ptr_id = c.id),
   'expressions', (SELECT coalesce(json_object_agg(p.name, encode(sha256(convert_to(e.expression, 'UTF8')), 'hex')), '{{}}')
@@ -313,6 +351,30 @@ def observed_state(expected, container, user, database, runner=subprocess.run):
     if len(lines) != 1:
         raise DriftError("unexpected database query output")
     return json.loads(lines[0])
+
+
+def observed_setting(containers, runner=subprocess.run):
+    """The return address each container runs with ('' when unset). printenv alone would not tell
+    an unset variable from a missing container, so the shell always prints the prefix."""
+    values = []
+    for container in containers:
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", container or ""):
+            raise DriftError("invalid container name")
+        result = runner(["docker", "exec", container, "sh", "-c", f'printf "value=%s" "${{{SETTING}-}}"'],
+                        capture_output=True, text=True)
+        if result.returncode != 0 or not result.stdout.startswith("value="):
+            raise DriftError(f"{SETTING} could not be read in a container")
+        values.append(result.stdout.removeprefix("value="))
+    return values
+
+
+def setting_failures(values):
+    failures = []
+    if len(set(values)) > 1:
+        failures.append(f"{SETTING} differs between the containers")
+    if any(value and not RETURN_ADDRESS.fullmatch(value) for value in values):
+        failures.append(f"{SETTING} is not https://HOST[:PORT]/account/callback: the rules ignore it")
+    return failures
 
 
 # --- comparison -------------------------------------------------------------------------
@@ -379,7 +441,7 @@ def compare(expected, observed, file_sha512, profile=PROFILE):
         if slug not in applications:
             failures.append(f"application {slug} missing")
             continue
-        mode, client_id, authentication, authorization, provider = applications[slug]
+        mode, client_id, authentication, authorization, provider, redirects = applications[slug]
         if mode != values["policy_engine_mode"]:
             failures.append(f"application {slug}: policy_engine_mode is {mode!r}, expected {values['policy_engine_mode']!r}")
         wanted_provider = expected["providers"].get(values.get("provider"))
@@ -387,9 +449,15 @@ def compare(expected, observed, file_sha512, profile=PROFILE):
             actual = {"client_id": client_id, "authentication_flow": authentication, "authorization_flow": authorization}
             if provider != values["provider"]:
                 failures.append(f"application {slug}: provider is not the declared one")
-            for attribute, value in wanted_provider.items():
-                if actual[attribute] != value:
+            for attribute, value in actual.items():
+                if wanted_provider[attribute] != value:
                     failures.append(f"application {slug}: provider {attribute} is not the declared one")
+            wanted_list, live_list = Counter(wanted_provider["return_addresses"]), Counter(return_addresses(redirects or []))
+            if surplus := (live_list - wanted_list).total():
+                failures.append(f"application {slug}: {surplus} return address(es) neither in the blueprint nor in {SETTING}")
+            if lacking := (wanted_list - live_list).total():
+                failures.append(f"application {slug}: {lacking} declared return address(es) missing (was the blueprint "
+                                f"applied after a change of {SETTING}?)")
 
     for kind, wanted_hashes, actual_hashes in (("expression policy", expected["expressions"], observed["expressions"]),
                                                ("scope mapping", expected["mappings"], observed["mappings"])):
@@ -434,6 +502,9 @@ def main(argv=None, runner=subprocess.run, out=sys.stdout):
     parser.add_argument("--db-user", default="authentik")
     parser.add_argument("--db-name", default="authentik")
     parser.add_argument("--yaml-via", metavar="AUTH_CONTAINER", help="parse the YAML inside this Auth container")
+    parser.add_argument("--setting-from", action="append", default=[], metavar="AUTH_CONTAINER",
+                        help=f"container whose {SETTING} counts (repeatable: the auth server and the worker); "
+                             "required when the blueprint reads it")
     parser.add_argument("--json", action="store_true", help="one JSON object instead of text")
     parser.add_argument("--expect-sha512", action="append", default=[], metavar="HEX",
                         help="sha512 of a reviewed blueprint file (repeatable, at least one required); "
@@ -446,10 +517,14 @@ def main(argv=None, runner=subprocess.run, out=sys.stdout):
         if any(not re.fullmatch(r"[0-9a-f]{128}", value) for value in pins):
             raise DriftError("--expect-sha512 takes a 128-character hexadecimal sha512")
         raw = args.blueprint.read_bytes()
-        expected = expected_state(load_blueprint(raw.decode("utf-8"), args.yaml_via, runner))
+        document = load_blueprint(raw.decode("utf-8"), args.yaml_via, runner)
+        if reads_setting(document) and not args.setting_from:
+            raise DriftError(f"the blueprint reads {SETTING}: pass --setting-from for the auth server and the worker")
+        settings = observed_setting(args.setting_from, runner) if reads_setting(document) else []
+        expected = expected_state(document, setting=settings[0] if settings else None)
         observed = observed_state(expected, args.db_container, args.db_user, args.db_name, runner)
         digest = hashlib.sha512(raw).hexdigest()
-        failures = compare(expected, observed, digest)
+        failures = setting_failures(settings) + compare(expected, observed, digest)
         if digest not in pins:
             failures.insert(0, "blueprint file sha512 is not one of the pinned reviewed values")
     except DriftError as exc:
@@ -464,6 +539,7 @@ def main(argv=None, runner=subprocess.run, out=sys.stdout):
     checked = None if status == 2 else {
         "stage_bindings": len(expected["stage_bindings"]), "policy_bindings": len(expected["policy_bindings"]),
         "expressions": len(expected["expressions"]), "mappings": len(expected["mappings"]),
+        "return_addresses": sum(len(p["return_addresses"]) for p in expected["providers"].values()),
         "brands": len(observed["brands"]), "instances": len(observed["instances"])}
     if args.json:
         out.write(json.dumps({"pass": status == 0, "failures": failures if status != 2 else [],
@@ -476,6 +552,7 @@ def main(argv=None, runner=subprocess.run, out=sys.stdout):
     else:
         out.write(f"PASS: alkion-lan matches {args.blueprint.name} ({checked['stage_bindings']} stage bindings, "
                   f"{checked['policy_bindings']} policy bindings, {checked['expressions']} expressions, "
+                  f"{checked['return_addresses']} return addresses, "
                   f"one successful instance with the owner-commissioning context, pinned file)\n")
     return status
 

@@ -24,10 +24,16 @@ drift = importlib.util.module_from_spec(spec)
 loader.exec_module(drift)
 
 BLUEPRINT = STACK / 'blueprints' / 'alkion-lan.yaml'
-ROLLBACK = STACK / 'rollback' / 'alkion-lan-20261123-rollback.yaml'
+ROLLBACK = STACK / 'rollback' / 'alkion-lan-20261223-rollback.yaml'
+REDESIGN_ROLLBACK = STACK / 'rollback' / 'alkion-lan-20261123-rollback.yaml'
 RAW = BLUEPRINT.read_bytes()
 SHA512 = hashlib.sha512(RAW).hexdigest()
 EXPECTED = drift.expected_state(drift.load_blueprint(RAW.decode()))
+ACCOUNT = 'https://hub.example.org/account/callback'
+WITH_ACCOUNT = drift.expected_state(drift.load_blueprint(RAW.decode()), setting=ACCOUNT)
+OWN = [('strict', 'authorization', 'dev.animusstudio.alkion.dev:/oauth2redirect'),
+       ('strict', 'authorization', 'http://127.0.0.1:43819/callback')]
+THIRD = ('strict', 'authorization', ACCOUNT)
 NORMAL, AUTHZ = 'animus-lan-normal', 'animus-lan-authorization'
 
 
@@ -42,7 +48,9 @@ def live(expected=EXPECTED, sha=SHA512):
     for slug, values in expected['applications'].items():
         provider = expected['providers'][values['provider']]
         apps.append([slug, values['policy_engine_mode'], provider['client_id'], provider['authentication_flow'],
-                     provider['authorization_flow'], values['provider']])
+                     provider['authorization_flow'], values['provider'],
+                     [{'matching_mode': mode, 'redirect_uri_type': kind, 'url': url}
+                      for mode, kind, url in provider['return_addresses']]])
     return {'read_only': 'on', 'transaction_read_only': 'on', 'flows': list(expected['flows']),
             'stage_bindings': rows, 'policy_bindings': pbs, 'applications': apps,
             'expressions': dict(expected['expressions']), 'mappings': dict(expected['mappings']),
@@ -66,19 +74,22 @@ class Expectation(unittest.TestCase):
         self.assertEqual(normal, {
             ('animus-lan-normal-identification', 10): gated, ('animus-lan-login', 50): gated,
             ('animus-lan-normal-denied', 60): gated,
-            ('animus-lan-totp-validation', 30): {'evaluate_on_plan': True, 're_evaluate_policies': False,
-                                                 'invalid_response_action': 'retry', 'policy_engine_mode': 'any'}})
+            ('animus-lan-totp-validation', 30): gated})
         self.assertFalse([key for key in EXPECTED['stage_bindings'] if key[0] == AUTHZ])
         pinned = {'enabled': True, 'negate': False, 'failure_result': False, 'timeout': 30}
         self.assertEqual(EXPECTED['policy_bindings'], {
             (('fsb', (NORMAL, 'animus-lan-normal-identification', 10)), 'animus-lan-entry-gate', 0): pinned,
+            (('fsb', (NORMAL, 'animus-lan-totp-validation', 30)), 'animus-lan-code-page', 0): pinned | {'failure_result': True},
             (('fsb', (NORMAL, 'animus-lan-login', 50)), 'animus-lan-login-gate', 0): pinned,
             (('fsb', (NORMAL, 'animus-lan-normal-denied', 60)), 'animus-lan-denied-notice', 0): pinned,
             (('app', 'alkion-lan'), 'animus-lan-pkce', 0): pinned,
             (('app', 'alkion-lan'), 'animus-lan-application', 1): pinned})  # issuance-closed: absent in the profile
         self.assertEqual(EXPECTED['applications']['alkion-lan']['policy_engine_mode'], 'all')
         self.assertEqual(EXPECTED['providers']['Alkion LAN commissioning'],
-                         {'client_id': 'alkion-lan', 'authentication_flow': NORMAL, 'authorization_flow': AUTHZ})
+                         {'client_id': 'alkion-lan', 'authentication_flow': NORMAL, 'authorization_flow': AUTHZ,
+                          'return_addresses': OWN})
+        self.assertEqual(WITH_ACCOUNT['providers']['Alkion LAN commissioning']['return_addresses'], [*OWN, THIRD])
+        self.assertEqual({**WITH_ACCOUNT, 'providers': None}, {**EXPECTED, 'providers': None})  # nothing else reads it
         self.assertIn('animus-lan-login-gate', EXPECTED['expressions'])
         self.assertEqual(sorted(EXPECTED['flows']), ['animus-lan-authorization', 'animus-lan-enrollment',
                                                      'animus-lan-normal', 'animus-lan-repair'])
@@ -87,15 +98,27 @@ class Expectation(unittest.TestCase):
         closed = drift.expected_state(drift.load_blueprint(RAW.decode()), {})
         self.assertIn((('app', 'alkion-lan'), 'animus-lan-issuance-closed', 2), closed['policy_bindings'])
 
-    def test_rollback_expectation_is_the_deployed_state(self):
-        expected = drift.expected_state(drift.load_blueprint(ROLLBACK.read_text()))
-        deployed = subprocess.run(['git', '-C', str(STACK), 'show', 'c693d82:stacks/ct-animus/blueprints/alkion-lan.yaml'],
-                                  capture_output=True, text=True, check=True).stdout
-        before = drift.expected_state(drift.load_blueprint(deployed))
-        self.assertEqual(expected['stage_bindings'], before['stage_bindings'])
-        self.assertEqual(expected['policy_bindings'], before['policy_bindings'])
-        self.assertEqual(expected['expressions'], before['expressions'])
-        self.assertEqual(expected['applications'], before['applications'])
+    def test_each_rollback_expectation_is_the_state_before_its_change(self):
+        for rollback, commit in ((ROLLBACK, '153c1be'), (REDESIGN_ROLLBACK, 'd712bb8')):
+            with self.subTest(rollback=rollback.name):
+                document = drift.load_blueprint(rollback.read_text())
+                self.assertFalse(drift.reads_setting(document))
+                expected = drift.expected_state(document, setting=ACCOUNT)  # ignored: no !Env in it
+                before = subprocess.run(['git', '-C', str(STACK), 'show',
+                                         commit + ':stacks/ct-animus/blueprints/alkion-lan.yaml'],
+                                        capture_output=True, text=True, check=True).stdout
+                self.assertEqual(expected, drift.expected_state(drift.load_blueprint(before)))
+                self.assertEqual(expected['providers']['Alkion LAN commissioning']['return_addresses'], OWN)
+
+    def test_the_address_pattern_is_the_one_of_the_rules(self):
+        self.assertEqual(RAW.decode().count('re.fullmatch(r"' + drift.RETURN_ADDRESS.pattern + '", account)'), 2)
+        self.assertEqual(RAW.decode().count(drift.SETTING + '", "")'), 2)
+
+    def test_any_other_environment_variable_is_refused(self):
+        text = RAW.decode().replace('- !Env ANIMUS_ACCOUNT_RETURN_ADDRESS', '- !Env OTHER')
+        self.assertNotEqual(text, RAW.decode())
+        with self.assertRaises(drift.DriftError):
+            drift.expected_state(drift.load_blueprint(text))
 
     def test_expressions_are_hashed_as_stored(self):
         self.assertEqual(drift.stored_hash('return False\n'), hashlib.sha256(b'return False').hexdigest())
@@ -149,6 +172,15 @@ class Comparison(unittest.TestCase):
             'expression edited': lambda o: o['expressions'].__setitem__('animus-lan-login-gate', '0' * 64),
             'expression missing': lambda o: o['expressions'].pop('animus-lan-application'),
             'mapping edited': lambda o: o['mappings'].__setitem__('animus.lan/qualified-openid-v2', '0' * 64),
+            'return address added': lambda o: o['applications'][0][6].append(
+                {'matching_mode': 'strict', 'redirect_uri_type': 'authorization', 'url': ACCOUNT}),
+            'return address twice': lambda o: o['applications'][0][6].append(dict(o['applications'][0][6][0])),
+            'return address removed': lambda o: o['applications'][0][6].pop(),
+            'return address as a pattern': lambda o: o['applications'][0][6][1].__setitem__('matching_mode', 'regex'),
+            'return address of another type': lambda o: o['applications'][0][6][1].__setitem__('redirect_uri_type', 'logout'),
+            'return address changed': lambda o: o['applications'][0][6][1].__setitem__('url', ACCOUNT),
+            'code page rule deleted': lambda o: o['policy_bindings'].remove(gate(o, 'animus-lan-code-page')),
+            'code page rule fails to false': lambda o: gate(o, 'animus-lan-code-page').__setitem__(6, False),
             'brand authentication flow': lambda o: o['brands'][0].__setitem__('flow_authentication', NORMAL),
             'brand user switch flow': lambda o: o['brands'][0].__setitem__('flow_user_switch', NORMAL),
             'brand authentication unset': lambda o: o['brands'][0].__setitem__('flow_authentication', None),
@@ -176,18 +208,65 @@ class Comparison(unittest.TestCase):
         self.assertFalse(any('f' * 16 in failure for failure in failures))
 
 
+SETTING_FROM = ('--setting-from', 'ct-animus-auth-server-1', '--setting-from', 'ct-animus-auth-worker-1')
+
+
 class Command(unittest.TestCase):
-    def run_main(self, observed, extra=(), pins=(SHA512,)):
-        calls = []
+    def run_main(self, observed, extra=(), pins=(SHA512,), settings=('', ''), blueprint=BLUEPRINT, setting_from=SETTING_FROM):
+        calls, values = [], iter(settings)
 
         def runner(argv, **kwargs):
+            if 'psql' not in argv:
+                self.assertEqual(argv[:2] + argv[3:], ['docker', 'exec', 'sh', '-c',
+                                                       'printf "value=%s" "${ANIMUS_ACCOUNT_RETURN_ADDRESS-}"'])
+                value = next(values)
+                return subprocess.CompletedProcess(argv, 1 if value is None else 0, '' if value is None else 'value=' + value, '')
             calls.append((argv, kwargs.get('input', '')))
             return subprocess.CompletedProcess(argv, 0, json.dumps(observed) + '\n', '')
         out = io.StringIO()
         pinned = [arg for pin in pins for arg in ('--expect-sha512', pin)]
-        status = drift.main(['--db-container', 'ct-animus-auth-postgres-1', '--blueprint', str(BLUEPRINT), *pinned,
-                             *extra], runner=runner, out=out)
+        status = drift.main(['--db-container', 'ct-animus-auth-postgres-1', '--blueprint', str(blueprint), *pinned,
+                             *setting_from, *extra], runner=runner, out=out)
         return status, out.getvalue(), calls
+
+    def test_the_list_must_be_the_one_of_the_setting(self):
+        for name, state, settings, wanted in (
+                ('unset, two', EXPECTED, ('', ''), []),
+                ('set and applied', WITH_ACCOUNT, (ACCOUNT, ACCOUNT), []),
+                ('added in the admin pages alone', WITH_ACCOUNT, ('', ''),
+                 ['application alkion-lan: 1 return address(es) neither in the blueprint nor in ANIMUS_ACCOUNT_RETURN_ADDRESS']),
+                ('set, not applied', EXPECTED, (ACCOUNT, ACCOUNT),
+                 ['application alkion-lan: 1 declared return address(es) missing (was the blueprint applied after a '
+                  'change of ANIMUS_ACCOUNT_RETURN_ADDRESS?)']),
+                ('only one container has it', WITH_ACCOUNT, (ACCOUNT, ''),
+                 ['ANIMUS_ACCOUNT_RETURN_ADDRESS differs between the containers'])):
+            with self.subTest(case=name):
+                status, text, _ = self.run_main(live(state), extra=['--json'], settings=settings)
+                self.assertEqual((status, json.loads(text)['failures']), (1 if wanted else 0, wanted))
+                self.assertNotIn('example.org', text)
+        status, text, _ = self.run_main(live(WITH_ACCOUNT), settings=(ACCOUNT, ACCOUNT))
+        self.assertIn('3 return addresses', text)
+
+    def test_an_invalid_setting_is_reported_even_when_applied(self):
+        for value in ('http://hub.example.org/account/callback', 'https://hub.example.org/', ACCOUNT + '\n', '*'):
+            state = drift.expected_state(drift.load_blueprint(RAW.decode()), setting=value)
+            status, text, _ = self.run_main(live(state), extra=['--json'], settings=(value, value))
+            self.assertEqual((status, json.loads(text)['failures']), (1, [
+                'ANIMUS_ACCOUNT_RETURN_ADDRESS is not https://HOST[:PORT]/account/callback: the rules ignore it']))
+            self.assertNotIn('example.org', text)
+
+    def test_the_setting_must_be_readable_and_is_asked_for(self):
+        status, text, calls = self.run_main(live(), setting_from=())
+        self.assertEqual((status, calls), (2, []))
+        self.assertIn('pass --setting-from', text)
+        self.assertEqual(self.run_main(live(), settings=('', None))[:2],
+                         (2, 'ERROR: ANIMUS_ACCOUNT_RETURN_ADDRESS could not be read in a container\n'))
+        self.assertEqual(self.run_main(live(), setting_from=('--setting-from', 'x; id'))[0], 2)
+        # The rollback reads no setting, so none is needed and none is read.
+        sha = hashlib.sha512(ROLLBACK.read_bytes()).hexdigest()
+        state = drift.expected_state(drift.load_blueprint(ROLLBACK.read_text()))
+        for given in ((), SETTING_FROM):
+            self.assertEqual(self.run_main(live(state, sha), pins=(sha,), settings=(), blueprint=ROLLBACK, setting_from=given)[0], 0)
 
     def test_pinned_reviewed_file_passes(self):
         rollback = hashlib.sha512(ROLLBACK.read_bytes()).hexdigest()
@@ -245,9 +324,11 @@ class Command(unittest.TestCase):
 
     def test_errors_exit_2_with_a_generic_message(self):
         def failing(argv, **kwargs):
+            if 'psql' not in argv:
+                return subprocess.CompletedProcess(argv, 0, 'value=', '')
             return subprocess.CompletedProcess(argv, 1, '', 'psql: FATAL: details that must not be printed')
         out = io.StringIO()
-        pin = ['--expect-sha512', SHA512]
+        pin = ['--expect-sha512', SHA512, *SETTING_FROM]
         status = drift.main(['--db-container', 'c', '--blueprint', str(BLUEPRINT), *pin], runner=failing, out=out)
         self.assertEqual(status, 2)
         self.assertEqual(out.getvalue(), 'ERROR: read-only database query failed\n')
