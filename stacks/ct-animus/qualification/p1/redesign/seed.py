@@ -118,6 +118,9 @@ def apply_and_wait(instance, timeout=240):
         if instance.last_applied > before and instance.status != "unknown" and instance.last_applied_hash == digest:
             break
         time.sleep(2)
+    # Another apply may still run (the watcher's own). It would undo what the next step does
+    # to the setup, for example a fault it injects.
+    settle(instance)
     return {"valid": valid, "warnings": warnings, "applied": instance.status == "successful"
             and instance.last_applied_hash == digest, "status": instance.status}
 
@@ -163,7 +166,6 @@ def discover_instance():
     instance.context = CONTEXT
     instance.save()
     second = apply_and_wait(instance)
-    settle(instance)
     if instance.context != CONTEXT:
         raise SystemExit("the instance lost its context")
     second["issuance_closed_bound"] = PolicyBinding.objects.filter(policy__name="animus-lan-issuance-closed").exists()

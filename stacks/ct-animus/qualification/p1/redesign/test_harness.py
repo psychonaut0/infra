@@ -57,6 +57,7 @@ class HarnessTests(unittest.TestCase):
         seed = (ROOT / 'seed.py').read_text()
         self.assertIn('    settle(instance)\n    instance.context = CONTEXT\n', seed)
         self.assertIn('raise SystemExit("the instance lost its context")', seed)
+        self.assertIn('    settle(instance)\n    return {"valid": valid', seed)
 
     def test_images_are_checked_by_their_files_before_use(self):
         script = (ROOT / 'run.sh').read_text()

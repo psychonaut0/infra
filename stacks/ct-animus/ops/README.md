@@ -174,6 +174,10 @@ falls back to its closed profile and nobody can sign in until step 2 is done aga
 drift check reports that state too. A restart alone does not apply a changed value: the
 file itself is the same, and the worker only applies a file that changed.
 
+To go back to the setup from before this setting, apply
+`rollback/alkion-lan-20261223-rollback.yaml` **before** the old `alkion-lan.yaml` or the old
+image comes back. The old file straight over the new state refuses every sign-in.
+
 ## Backup and monitoring installation
 
 Use [coherent backup](../backup/README.md), existing forced backup SSH key and

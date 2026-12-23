@@ -849,6 +849,10 @@ The tables of the older campaigns above stay as they were recorded.
   only from this state and works on both images. To go further back, apply it first and
   then `alkion-lan-20261123-rollback.yaml`: that older file alone would leave the code page
   hidden and refuse every login.
+- **The same holds for the deployed file itself.** Putting the old `alkion-lan.yaml` straight
+  back over the new state refuses every login (measured; the drift check reports the
+  leftover rule). Apply the rollback file first. After that the old file can be applied and
+  the old drift check passes with its old pin, on the old image too (measured).
 - **Images.** `redesign/run.sh` checks an image by its user and the three files the backport
   installs. The recipe and both checksums are in the Animus repository,
   `infra/authentik/image/`.
@@ -867,8 +871,43 @@ subnet of their own, so both can run side by side.
 | `rollback/alkion-lan-20261223-rollback.yaml` | `24457cdb66d7e9cc02b09fbdc1ea6f82d835881928ab783cb4a660e5b0220095` |
 | `ops/check-alkion-lan-drift` | `ea4c2d6b41fea9ae69b6c5fdc31b00a53cdf1da00f978b50ea9e75540b792f9d` |
 | `qualification/p1/redesign/actor.py` | `fabb30dd8e21fe1c2dbb825f4fa4727ef917a3bde3525931d1e7261448f43707` |
-| `qualification/p1/redesign/seed.py` | `a0026943e8ecee2309974c301bf69f4b8e4f92fc0cc29147ccd89adb1424b0df` |
+| `qualification/p1/redesign/seed.py` | `ba92227bc92b476ab5c18390424f491da8eea495b191cec7d14f82259049b082` |
 | `qualification/p1/redesign/run.sh` | `3e55ec6b11c84bf50cd7ac4a3b9f63ce78586d92bd2c2a7aa629eac3e3ed67f8` |
 | `qualification/p1/native/native.py` | `96dd7bcb8dfd28755a19d22e92c6d30cc77a05fe9b089ee37d38a15b0ffb31a3` |
 | `qualification/p1/native/seed_native.py` | `ca419077c70d0e9fa74c2cf91342b09e29836e02c758f66fd329a460d5f0be7d` |
 | `qualification/p1/native/run.sh` | `94921e5f77318b45ecd858cd95d7f58183356b1f2d21ff0938a39ed511d36e42` |
+
+**Run** (infra `6f99af8`, clean tree, 2026-12-23, both campaigns side by side):
+
+- `redesign/run.sh campaign` → `{"campaign": "done"}`, exit 0, 10:43–11:58 UTC, 179
+  receipts, `SHA256SUMS` `9fa4e9d3928c8c5fca389cf6d22c5e1c395ed6b1673adab5e078ab915e17cde0`.
+  112 of the receipts it shares with the campaign of 2026-11-24 have the same outcome.
+  The intended difference: with the brand misconfigured to the Alkion flow, "add user" now
+  ends in the notice instead of an empty code page (33).
+- One case had to be repeated: an apply that was still running undid the injected login-gate
+  fault of case 44 before the sign-in. `seed.py` now waits for running applies. Repeated on
+  the same instance: refused, and the drift check reports it, as in November. The table
+  above holds `seed.py` with that wait; the campaign ran with the one of `6f99af8`.
+- `native/run.sh campaign` → `{"campaign": "done"}`, exit 0, 10:43–10:55 UTC,
+  `SHA256SUMS` over 155 files `a3ab633649881c437f6f4caab1d108322ffb4babf613c9bfd66342f314593492`.
+  Every case it shares with the campaign of 2026-11-30 has the same outcome.
+
+| What | Result |
+| --- | --- |
+| 30 wrong passwords at once, one session; the same, each the first request of a new session | 10 looked at (10 failed-login events), 20 refused; both |
+| 30 right passwords at once, each a new session | 10 reach the code page, 20 refused |
+| Ten wrong ones, then the right one; the same after ten unknown names | refused with the notice in the same answer, no session |
+| The same account from another connection meanwhile | signs in |
+| Another address of the same /64; the next /64; the same IPv4 address in mapped form; the next IPv4 address | refused; code page; refused; code page |
+| Address `255.255.255.255`, also mapped, wrong and right password | refused, 0 events |
+| No, an empty and a broken header, 15 tries | 10 looked at, 5 refused: one shared bucket |
+| Page opened 30 times, then a sign-in | works |
+| Slots aged by 600 s; three of them by 901 s more; all | refused; exactly 3 more tries; sign-in works |
+| Return address: not set; in the list alone; set but not applied; applied | refused; refused and reported; refused and reported; works, drift PASS with 3 |
+| `ak apply_blueprint` | nobody gets a code, reported; the task restores it |
+| Setting with `http://`, applied | opens nothing, reported |
+| Code-page rule broken; inverted | eligible sign in; nobody does. A refused form gets no session in either |
+| Old setup on the new image; way back on the new image; way back on the old image without the setting | sign-in works and drift PASS in each |
+| Alkion's client: ten wrong passwords, then the right one | `refused`, 0 sessions |
+
+Not covered here: HTTPS, the ingress in front of the login, and a real 15-minute wait.
