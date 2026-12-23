@@ -13,11 +13,12 @@
 
 ## Restore from the nightly copy
 
-The door stays closed until the last step, and only that step needs the internet on the
-machine. The whole order was gone through twice on 2026-12-23 in a practice copy of the
-machine, with the real login and a year of made-up data, the second time by somebody who had
-only this guide. Not tried: making the container itself with its system, firewall and Docker
-(the beginning of step 1).
+The door stays closed until the last step. The machine needs the internet only for that step,
+and a new machine for step 1. On 2026-12-23 somebody who had only this guide went through it
+in a practice copy of the machine, with the real login and a year of made-up data: once on a
+wiped machine, once on the same one with a destroyed database. Both times everything came
+back. Not tried: making the container itself with its system, firewall, Docker and images (the
+beginning of step 1).
 
 | In the copy | What |
 | --- | --- |
@@ -67,29 +68,51 @@ docker rm ct-animus-app-postgres-1 ct-animus-auth-postgres-1
 docker volume rm ct-animus_app-database ct-animus_auth-database
 ```
 
-Go on with the rest of step 2. It brings that night's settings too: if you changed one since
-then, for example the server's address, compare them with the kept ones before step 3. In step 5
-say `"the same machine, its old databases removed"`. `/root/before-restore.tar.gz` holds every
-secret, so delete it when all is right.
+Go on with the rest of step 2. It brings that night's settings too. Before step 3, this names
+the files that were changed since then (no word: none), for example by a new address of the
+server; keep the right ones:
+
+```sh
+install -d -m 0700 /root/kept && tar -C /root/kept -xzf /root/before-restore.tar.gz opt etc
+diff -q /root/kept/opt/stacks/ct-animus/.env .env
+diff -rq /root/kept/opt/stacks/ct-animus/secrets secrets
+```
+
+In step 5 say `"the same machine, its old databases removed"`. `/root/before-restore.tar.gz` and
+`/root/kept` hold every secret, so delete them when all is right.
 
 ### The steps
 
 **1. The machine, with the door shut.** Keep the old machine off: two servers with one
 identity must never run together. The container comes first, as in
 [host reservation](../README.md#host-reservation-offline-creation-and-containment) and
-[the guard](../network/README.md), with the four values that `machine-config.tar.gz` of the copy
-has in `etc/animus-ingress-guard/config.json`; then the program images, number 1 of
-[private delivery](../README.md#private-delivery-and-secrets). Make no passwords, users or
-settings: they come from the copy.
+[the guard](../network/README.md). The guard's four values are in the copy; on proxmoxmain:
 
-Then this stack's files. **On the computer with this repository**, branch `master`, in its folder
-`stacks/ct-animus` (if step 3 refuses later, the settings may belong to an older state of it):
+```sh
+tar -xzOf /var/backup-export/ct-animus/machine-config.tar.gz etc/animus-ingress-guard/config.json
+```
+
+Make no passwords, users or settings: they come from the copy. Then this stack's files. **On the
+computer with this repository**, branch `master`, in its folder `stacks/ct-animus` (if step 3
+refuses later, the settings may belong to an older state of it):
 
 ```sh
 git archive HEAD | ssh root@192.168.3.20 'install -d /opt/stacks/ct-animus && tar -C /opt/stacks/ct-animus -xf -'
 ```
 
-On ct-animus. This puts the programs in their places and starts nothing:
+Then the five program images. The server's and the login's come from their saved archives with
+`docker image load`, number 1 of [private delivery](../README.md#private-delivery-and-secrets).
+Their IDs must be `API_IMAGE_ID` and `AUTH_IMAGE_ID` in the copy's `.env`. If an archive is lost, a
+newly built image has another ID: then change name and ID there in step 2. The other three are
+public; on ct-animus:
+
+```sh
+cd /opt/stacks/ct-animus
+awk '/image: .*@sha256:/ {print $2}' docker-compose.yml gate/docker-compose.yml | xargs -n 1 docker pull
+```
+
+This puts the programs in their places and starts nothing. (The others that `ops/README.md`
+lists belong to the backup below that is not in use.)
 
 ```sh
 cd /opt/stacks/ct-animus
@@ -273,17 +296,19 @@ systemctl list-timers alkion-lan-drift.timer animus-report.timer
 Both timers must be listed: the daily check, and the hourly report to the home monitor. A new
 machine doesn't start by itself yet. **On proxmoxmain:** `pct set 117 --onboot 1`.
 
-If the door doesn't open, all the rest is restored all the same, and the door goes on trying by
-itself. Look whether the machine has internet, and whether the tunnel is still there in
-Cloudflare's dashboard under Networks > Tunnels. This shows its ID:
+If the door doesn't open, for example with `tunnel does not run`, all the rest is restored all
+the same, and it goes on trying by itself, also where it says `Close the door`; `door.py close`
+ends that. Look whether the machine has internet, and whether the tunnel with this ID is still
+there in Cloudflare's dashboard, under Networks > Tunnels:
 
 ```sh
-python3 -c 'import json; print(json.load(open("/opt/stacks/ct-animus/secrets/tunnel-credentials.json"))["TunnelID"])'
+curl -sI https://www.cloudflare.com | head -1   # any answer will do
+python3 -c 'import json; print(json.load(open("secrets/tunnel-credentials.json"))["TunnelID"])'
 ```
 
-If it was deleted, make a new one, put its credentials file
-[in the place of the old one](../README.md#private-files), let both names point to it, and
-`open` again.
+If it was deleted: `cloudflared tunnel create NAME` on your computer makes a new one and its
+credentials file, which goes [in the place of the old one](../README.md#private-files). Both names
+must then point to `<the new ID>.cfargotunnel.com`; keep their comment. Then `open` again.
 
 The phone will usually ask for a new sign-in, because it has renewed its old one since the
 copy was made. What it recorded stays on it. It sees by the new number that the server was
