@@ -47,6 +47,17 @@ class HarnessTests(unittest.TestCase):
         printed = re.findall(r'print\((.*)\)', source)
         self.assertEqual(printed, ['"T4ACTOR " + json.dumps(results, sort_keys=True)'])
 
+    def test_campaign_stops_when_a_step_it_builds_on_failed(self):
+        script = (ROOT / 'run.sh').read_text()
+        campaign = script.split('  campaign)')[1]
+        for step in ('39d-drift-forward', '132-drift-rollback', '134d-drift-rollback-old-image', '137-drift-reforward'):
+            self.assertIn(f'must "$out/{step}.json" \'"pass": true\'', campaign)
+        self.assertIn('05-drift-base 09-drift-base 14-drift-forward; do must', campaign)
+        # An apply that is still running would save the old context over the new one.
+        seed = (ROOT / 'seed.py').read_text()
+        self.assertIn('    settle(instance)\n    instance.context = CONTEXT\n', seed)
+        self.assertIn('raise SystemExit("the instance lost its context")', seed)
+
     def test_images_are_checked_by_their_files_before_use(self):
         script = (ROOT / 'run.sh').read_text()
         self.assertEqual(script.count('"$files" == "$expected"'), 1)

@@ -138,6 +138,8 @@ class IsolationTests(unittest.TestCase):
     def test_campaign_stops_on_any_failure(self):
         campaign = self.script.split("  campaign)")[1].split("  down)")[0]
         self.assertIn("set -euo pipefail", self.script)
+        for step in ("04-drift-forward", "19-drift-forward", "21-drift-rollback", "25-drift-reforward"):
+            self.assertIn(f'must "$steps/{step}.json" \'"pass": true\'', campaign)
         self.assertIn('wait "$pid" || {', campaign)
         self.assertNotIn("\n    wait\n", campaign)
         for compared in ("18a-trace-mimic-happy", "18b-trace-probe-happy", "18c-trace-wrong-password-mimic-probe",

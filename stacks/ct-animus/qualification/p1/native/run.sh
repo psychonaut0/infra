@@ -103,6 +103,11 @@ probe() {
   python3 -I "$HERE/probe.py" summary "$pcase" "$OUT/probe" "$digest" "$HERE/happy.trace.json"
 }
 
+must() {
+  # A step the rest of the campaign builds on: without its result, stop here.
+  grep -qF -- "$2" "$1" || { echo "{\"campaign\": \"stopped: $(basename "$1")\"}"; exit 1; }
+}
+
 case "${1:-}" in
   up)
     "$REDESIGN" up > "$STATE/.up.json" || { cat "$STATE/.up.json"; rm -f "$STATE/.up.json"; exit 1; }
@@ -134,6 +139,7 @@ case "${1:-}" in
     for step in "install base" "seed instance" "apply forward" "drift forward" "seed-native users"; do
       i=$((i + 1)); "$0" $step > "$steps/$(printf %02d $i)-${step// /-}.json"
     done
+    must "$steps/04-drift-forward.json" '"pass": true'
     # Over 300 s by waiting (the harness's own approach), in parallel with the rest.
     slow=()
     # A stopped campaign stops its background sets too (their containers go with `down`).
@@ -152,6 +158,7 @@ case "${1:-}" in
     "$0" parked deactivated-after-code "$REDESIGN" seed deactivate:nat-deact-code > "$steps/14-parked-deactivated-after-code.json"
     "$0" probe happy > "$steps/15-probe-happy.json"
     "$0" probe wrong-password > "$steps/16-probe-wrong-password.json"
+    for step in 15-probe-happy 16-probe-wrong-password; do must "$steps/$step.json" '"outcome": "code"'; done
     for pid in "${slow[@]}"; do wait "$pid" || { echo '{"campaign": "stopped: a slow native set failed"}'; exit 1; }; done
     "$0" seed-native sessions > "$steps/17-native-sessions.json"
     # Client traces (spec decision 10); each exits non-zero, and stops the campaign, when unequal.
@@ -160,17 +167,23 @@ case "${1:-}" in
     python3 -I "$HERE/redact.py" trace "$OUT/records/wrong-password.json" "$OUT/probe/wrong-password.probe.json" \
       > "$steps/18c-trace-wrong-password-mimic-probe.json"
     "$0" drift forward > "$steps/19-drift-forward.json"
+    must "$steps/19-drift-forward.json" '"pass": true'
     # The rollback to the file deployed before public access: the same two screens, drift PASS.
     "$0" apply rollback > "$steps/20-apply-rollback.json"
     "$0" drift rollback > "$steps/21-drift-rollback.json"
+    must "$steps/21-drift-rollback.json" '"pass": true'
     "$0" native rollback > "$steps/22-native-rollback.json"
     "$0" probe rollback > "$steps/23-probe-rollback.json"
+    must "$steps/22-native-rollback.json" '"outcome": {"kind": "code"}'
+    must "$steps/23-probe-rollback.json" '"outcome": "code"'
     python3 -I "$HERE/redact.py" trace "$OUT/records/rollback.json" "$OUT/probe/rollback.probe.json" \
       > "$steps/23b-trace-rollback-mimic-probe.json"
     # Forward again: 2 screens again, drift PASS with the same pins.
     "$0" apply forward > "$steps/24-apply-forward.json"
     "$0" drift forward > "$steps/25-drift-reforward.json"
+    must "$steps/25-drift-reforward.json" '"pass": true'
     "$0" native reforward > "$steps/26-native-reforward.json"
+    must "$steps/26-native-reforward.json" '"outcome": {"kind": "code"}'
     python3 -I "$HERE/redact.py" trace "$HERE/happy.trace.json" "$OUT/records/reforward.json" > "$steps/26b-trace-mimic-reforward.json"
     "$0" seed-native sessions > "$steps/27-native-sessions.json"
     # Writes SHA256SUMS (every receipt so far) and summary.json; exits non-zero on a finding.

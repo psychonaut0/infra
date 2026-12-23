@@ -867,8 +867,8 @@ subnet of their own, so both can run side by side.
 | `rollback/alkion-lan-20261223-rollback.yaml` | `24457cdb66d7e9cc02b09fbdc1ea6f82d835881928ab783cb4a660e5b0220095` |
 | `ops/check-alkion-lan-drift` | `ea4c2d6b41fea9ae69b6c5fdc31b00a53cdf1da00f978b50ea9e75540b792f9d` |
 | `qualification/p1/redesign/actor.py` | `fabb30dd8e21fe1c2dbb825f4fa4727ef917a3bde3525931d1e7261448f43707` |
-| `qualification/p1/redesign/seed.py` | `b0533c55410a9639a9b8b34d47445c1c14504b1aecff7495c663281d5c69e1ea` |
-| `qualification/p1/redesign/run.sh` | `782b116457130c2b9f564dd7d305d6ae48a91f1f5f3c96a9b2e256bb45c597e0` |
+| `qualification/p1/redesign/seed.py` | `a0026943e8ecee2309974c301bf69f4b8e4f92fc0cc29147ccd89adb1424b0df` |
+| `qualification/p1/redesign/run.sh` | `3e55ec6b11c84bf50cd7ac4a3b9f63ce78586d92bd2c2a7aa629eac3e3ed67f8` |
 | `qualification/p1/native/native.py` | `96dd7bcb8dfd28755a19d22e92c6d30cc77a05fe9b089ee37d38a15b0ffb31a3` |
 | `qualification/p1/native/seed_native.py` | `ca419077c70d0e9fa74c2cf91342b09e29836e02c758f66fd329a460d5f0be7d` |
-| `qualification/p1/native/run.sh` | `ff240b40ff4d524b9ebd1978f11f3673c0b0ba283d994a70b12ec46241eb779e` |
+| `qualification/p1/native/run.sh` | `94921e5f77318b45ecd858cd95d7f58183356b1f2d21ff0938a39ed511d36e42` |

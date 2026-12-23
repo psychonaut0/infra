@@ -163,7 +163,11 @@ After a changed value (also after removing it):
    ```
 
 3. Run the drift check. It must pass, with three return addresses when the value is set
-   and two when it is not. Until step 2 has finished it reports the difference.
+   and two when it is not. Until step 2 has finished, up to a minute, it reports the
+   difference.
+
+Don't edit the instance itself (its context, for example) while an apply runs: the apply
+ends by saving the whole instance as it was at its start, and the edit is lost.
 
 **Never use `ak apply_blueprint`.** It ignores the instance's stored context, so the file
 falls back to its closed profile and nobody can sign in until step 2 is done again. The

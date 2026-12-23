@@ -129,6 +129,22 @@ def the_instance():
     return instances[0]
 
 
+def settle(instance, timeout=240):
+    """Wait until no apply of this instance and no discovery is waiting or running. An apply
+    ends by saving the whole instance as it read it at its start, so one that is still
+    running would put the old context back over a new one."""
+    from authentik.tasks.models import Task
+    from django.db.models import Q
+    ours = Q(actor_name__endswith="blueprints_discovery") | Q(rel_obj_id=str(instance.pk))
+    deadline, quiet = time.time() + timeout, 0
+    while quiet < 3:
+        if time.time() > deadline:
+            raise SystemExit("blueprint tasks do not settle")
+        quiet = 0 if Task.objects.filter(ours).exclude(state__in=("done", "rejected")).exists() else quiet + 1
+        time.sleep(2)
+    instance.refresh_from_db()
+
+
 def discover_instance():
     """First apply as on CT117: discovery creates the instance (empty context, issuance
     closed), then the operator sets the owner-commissioning context and applies."""
@@ -143,9 +159,13 @@ def discover_instance():
         instance.refresh_from_db()
     closed = PolicyBinding.objects.filter(policy__name="animus-lan-issuance-closed").exists()
     first = {"status": instance.status, "context": instance.context, "issuance_closed_bound": closed}
+    settle(instance)
     instance.context = CONTEXT
     instance.save()
     second = apply_and_wait(instance)
+    settle(instance)
+    if instance.context != CONTEXT:
+        raise SystemExit("the instance lost its context")
     second["issuance_closed_bound"] = PolicyBinding.objects.filter(policy__name="animus-lan-issuance-closed").exists()
     return {"discovered": first, "owner_commissioning": second, "instance": instance_state()}
 

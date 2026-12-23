@@ -159,6 +159,11 @@ drift() {
     "$output" "$status" "$1"
 }
 
+must() {
+  # A step the rest of the campaign builds on: without its result, stop here.
+  grep -qF -- "$2" "$1" || { echo "{\"campaign\": \"stopped: $(basename "$1")\"}"; exit 1; }
+}
+
 case "${1:-}" in
   up)
     [[ ! -e "$STATE/nonce" ]] || { echo "state already in use" >&2; exit 2; }
@@ -229,6 +234,7 @@ case "${1:-}" in
                 "install forward" "seed rename-probe" "seed apply" "apply forward" "drift forward" "seed inventory"; do
       i=$((i + 1)); "$0" $step > "$out/$(printf %02d $i)-${step// /-}.json"
     done
+    for step in 05-drift-base 09-drift-base 14-drift-forward; do must "$out/$step.json" '"pass": true'; done
     # The website's return address (ops/README.md "Return address"). Not set: refused. In
     # the provider's list alone: refused and reported. Set but not applied: refused and
     # reported. Applied by the task: works. Applied the wrong way: the sign-in is closed.
@@ -241,6 +247,7 @@ case "${1:-}" in
                 "setting $hub" "seed apply" "drift forward"; do
       i=$((i + 1)); tag=${step%%:*}; "$0" $step > "$out/19-$(printf %02d $i)-${tag// /-}.json"
     done
+    for step in 06 12 17 23 30; do must "$out/19-$step-drift-forward.json" '"pass": true'; done
     for set in slow-password slow-after-totp slow-on-page slow-stale slow-other-stale; do
       "$0" actor "$set" > "$out/20-$set.json" &
     done
@@ -279,6 +286,7 @@ case "${1:-}" in
     "$0" drift edited > "$out/39b-drift-edited-applied.json"
     "$0" apply forward > "$out/39c-apply-forward.json"
     "$0" drift forward > "$out/39d-drift-forward.json"
+    must "$out/39d-drift-forward.json" '"pass": true'
     n=40
     for fault in inject:animus-lan-entry-gate inject:animus-lan-login-gate inject:animus-lan-denied-notice \
                  inject:animus-lan-application inject:animus-lan-pkce negate:animus-lan-login-gate \
@@ -307,6 +315,7 @@ case "${1:-}" in
     "$0" parked across-rollback "$0" apply rollback > "$out/130-across-rollback.json"
     "$0" apply rollback > "$out/131-apply-rollback-again.json"
     "$0" drift rollback > "$out/132-drift-rollback.json"
+    must "$out/132-drift-rollback.json" '"pass": true'
     # Exactly the deployed state: against the deployed file the only expected difference
     # is the file hash (the instance last applied the rollback file).
     "$0" drift base > "$out/132b-drift-rollback-against-base.json"
@@ -316,12 +325,14 @@ case "${1:-}" in
     "$0" setting none > "$out/134b-setting-none.json"
     "$0" image old > "$out/134c-image-old.json"
     "$0" drift rollback > "$out/134d-drift-rollback-old-image.json"
+    must "$out/134d-drift-rollback-old-image.json" '"pass": true'
     "$0" actor rollback > "$out/134e-actor-rollback-old-image.json"
     "$0" image new > "$out/134f-image-new.json"
     "$0" setting "$hub" > "$out/134g-setting.json"
     "$0" parked across-apply "$0" apply forward > "$out/135-across-apply.json"
     "$0" apply forward > "$out/136-apply-forward-again.json"
     "$0" drift forward > "$out/137-drift-reforward.json"
+    must "$out/137-drift-reforward.json" '"pass": true'
     "$0" actor reforward account > "$out/138-actor-reforward.json"
     "$0" seed inventory > "$out/139-inventory-reforward.json"
     echo '{"campaign": "done"}' ;;
