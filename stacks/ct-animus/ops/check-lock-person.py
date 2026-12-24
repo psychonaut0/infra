@@ -15,6 +15,8 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -53,6 +55,28 @@ for name in ("anna", "ben"):
         kind.objects.create(provider=provider, user=who, auth_time=now(), token="TOKENSECRET-" + name, _id_token="{{}}")
 print("PEOPLE DONE")
 '''
+
+# What switching off leaves: a code device and an API token of the login.
+LEFT = '''
+from authentik.core.models import Token, User
+from authentik.stages.authenticator_totp.models import TOTPDevice
+for name in ("anna", "ben"):
+    who = User.objects.get(username=name)
+    Token.objects.create(user=who, identifier="left-" + name, intent="api")
+    TOTPDevice.objects.create(user=who, name="left", confirmed=True)
+print("LEFT DONE")
+'''
+
+
+def way_back(worker, name):
+    """The guide's command before somebody is switched on again, as it stands there."""
+    found = re.findall(r'^ *(docker exec -e WHO=PERSON ct-animus-auth-worker-1 ak .*)$', (HERE / 'README.md').read_text(), re.MULTILINE)
+    if len(found) != 1:
+        raise SystemExit("the guide's command for letting somebody in again is not there once")
+    command = found[0].replace('ct-animus-auth-worker-1', worker).replace('PERSON', name)
+    result = subprocess.run(['bash', '-c', command], capture_output=True, text=True, timeout=180)
+    return (result.stdout.strip().splitlines() or [''])[-1]
+
 
 # In the place of the guarded launcher with `hub-api db revoke-access --account ID`: what
 # it is asked goes into a file; it knows two people, and `mode` says whether it works.
@@ -124,7 +148,13 @@ def main():
             said = io.StringIO()
             with mock.patch.multiple(lock, DATABASE=database, LOGIN=worker, SERVER=[str(command), *lock.SERVER[1:]]), \
                     mock.patch.object(lock.os, 'geteuid', return_value=0), contextlib.redirect_stdout(said):
-                code = lock.main([who])
+                # It ignores Ctrl-C from its two halves on; this check must not.
+                kept = {number: signal.getsignal(number) for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)}
+                try:
+                    code = lock.main([who])
+                finally:
+                    for number, handler in kept.items():
+                        signal.signal(number, handler)
             shown.append(said.getvalue())
             asked = [json.loads(line) for line in (folder / 'asked').read_text().splitlines()] if (folder / 'asked').exists() else []
             return code, said.getvalue().splitlines(), asked
@@ -142,8 +172,13 @@ def main():
                 code, said, called = run(wrong)
                 expect(f'a wrong name ({wrong}) does nothing', (code, said[0], called), (1, 'NOBODY HAS THIS NAME. Nothing was done. Capital letters count.', []))
             code, said, called = run('00000000-0000-4000-8000-000000000000')
-            expect('a wrong ID fails in both halves', (code, said[-1].split('.')[0], said[1], len(called)),
-                   (1, 'NOT FINISHED', '  FAILED: the login knows nobody with this ID.', 1))
+            expect('a wrong ID fails in both halves', (code, said[-1].split(',')[0], said[1], len(called)),
+                   (1, 'NOT FINISHED. The login knows nobody with this ID', '  FAILED: the login knows nobody with this ID.', 1))
+            account = '00000000-0000-4000-8000-000000000001'
+            (folder / 'people').write_text(json.dumps([*identity.values(), account]))
+            code, said, called = run(account)
+            expect('an ID that only the server knows', (code, said[-1].split(',')[0], called[0][-1]),
+                   (1, 'NOT FINISHED. The server ended the access of this ID', account))
             expect('nobody was switched off', (state('anna'), state('ben')), (ben, ben))
 
             for turn in ('the first time', 'a second time'):
@@ -179,6 +214,17 @@ def main():
             code, said, called = run(identity['anna'])
             expect('once the login is back it finishes, also by ID', (code, called, state('anna')[0], visit('anna')), (0, asked, 'f', REFUSED))
             expect('ben signs in', visit('ben'), IN)
+
+            expect('a code device and an API token of the login', 'LEFT DONE' in docker('exec', worker, 'ak', 'shell', '-c', LEFT), True)
+            left = lambda name: sql("SELECT (SELECT count(*) FROM authentik_core_token WHERE user_id = u.id), (SELECT count(*) FROM "
+                                    f"authentik_stages_authenticator_totp_totpdevice WHERE user_id = u.id) FROM authentik_core_user u WHERE username = '{name}';")
+            expect('locked out again, she still has both', (run('anna')[0], left('anna')), (0, '1|1'))
+            nobody = 'nobody with this name is switched off, nothing changed'
+            expect("the guide's command does nothing to somebody who is on", (way_back(worker, 'ben'), left('ben')), (nobody, '1|1'))
+            expect('and nothing for a wrong name', way_back(worker, 'nobody'), nobody)
+            expect('it takes both away', (way_back(worker, 'anna'), left('anna'), left('ben')), ('removed, code devices and tokens: 2', '0|0', '1|1'))
+            expect('run again, nothing is left', way_back(worker, 'anna'), 'removed, code devices and tokens: 0')
+            expect('and she is still off', state('anna')[0], 'f')
             everything = '\n'.join(shown)
             for secret in ('anna', 'ben', PASSWORD, 'TOKENSECRET', *identity.values()):
                 expect('no name, ID, password or token was shown', secret in everything, False)

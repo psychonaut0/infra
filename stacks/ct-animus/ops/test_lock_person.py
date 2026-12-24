@@ -7,9 +7,13 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
+import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -43,6 +47,8 @@ class LockPerson(unittest.TestCase):
                 raise answer
             return subprocess.CompletedProcess(command, answer[2], answer[0], answer[1])
         said = io.StringIO()
+        for number in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):  # The program changes them for good.
+            self.addCleanup(signal.signal, number, signal.getsignal(number))
         with mock.patch.object(lock.os, 'geteuid', return_value=0 if root else 1000), contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
             code = lock.main(list(arguments), runner=runner)
         for secret in (NAME, PERSON, PERSON.upper(), SECRET):
@@ -84,11 +90,23 @@ class LockPerson(unittest.TestCase):
         self.assertEqual((code, self.order()), (1, ['login', 'server']))
         self.assertIn('the login knows nobody with this ID', said)
         self.assertIn('REFUSED: unknown account', said)
-        self.assertIn('NOT FINISHED. Neither half worked', said)
+        self.assertTrue(said.splitlines()[-1].startswith('NOT FINISHED. The login knows nobody with this ID, and the server did nothing.'), said)
+
+    def test_an_id_only_the_server_knows(self):
+        code, said = self.run_with(PERSON, login=('lock-person: nobody\n', '', 0))
+        self.assertEqual((code, self.order()), (1, ['login', 'server']))
+        last = said.splitlines()[-1]
+        self.assertTrue(last.startswith('NOT FINISHED. The server ended the access of this ID, but the login knows nobody with it.'), said)
+        self.assertNotIn('See that the login runs', said)
+
+    def test_both_halves_fail(self):
+        code, said = self.run_with(PERSON, login=('', '', 1), server=('', '', 1))
+        self.assertEqual((code, self.order()), (1, ['login', 'server']))
+        self.assertTrue(said.splitlines()[-1].startswith('NOT FINISHED. Neither half worked'), said)
 
     def test_the_login_fails_and_the_server_s_half_still_runs(self):
         for login in (('', 'container is not running ' + SECRET, 1), ('lock-person: on\n', '', 0), ('lock-person: off\n', '', 1), (SECRET, '', 0),
-                      ('lock-person: off\nlock-person: on\n', '', 0), subprocess.TimeoutExpired('docker', 180), FileNotFoundError(SECRET)):
+                      ('lock-person: off\nlock-person: on\n', '', 0), subprocess.TimeoutExpired('docker', 180), FileNotFoundError(SECRET), MemoryError(SECRET)):
             with self.subTest(login=login):
                 code, said = self.run_with(NAME, login=login)
                 self.assertEqual((code, self.order()), (1, ['look', 'login', 'server']))
@@ -118,19 +136,103 @@ class LockPerson(unittest.TestCase):
                 self.assertIn('NOT LOCKED OUT. Nothing was done', said)
                 self.assertIn("with the person's ID instead of the name", said)
 
-    def test_stopped_by_hand_is_not_finished(self):
-        code, said = self.run_with(NAME, login=KeyboardInterrupt())
-        self.assertEqual(code, 1)
-        self.assertIn('STOPPED, SO NOT FINISHED', said)
+    def test_stopped_by_hand_before_the_halves(self):
+        code, said = self.run_with(NAME, look=KeyboardInterrupt())
+        self.assertEqual((code, self.order()), (1, ['look']))
+        self.assertIn('STOPPED. Nothing was done.', said)
 
     def test_only_root_and_only_a_name(self):
         code, said = self.run_with(NAME, root=False)
         self.assertEqual((code, self.calls), (1, []))
         self.assertIn('NOTHING WAS DONE', said)
-        for given in ((), ('',), ('a\nb',), ('x' * 151,), (NAME, NAME)):
-            with self.subTest(given=given), self.assertRaises(SystemExit) as ended:
-                self.run_with(*given)
-            self.assertEqual((ended.exception.code, self.calls), (2, []))
+        # run_with looks that nothing of the input is said back.
+        for given in ((), ('',), ('a\nb',), (SECRET * 20,), (NAME, NAME), (SECRET, NAME), ('--' + SECRET,), ('--who', NAME), ('-' + NAME,), (NAME, '--help')):
+            with self.subTest(given=given):
+                code, said = self.run_with(*given)
+                self.assertEqual((code, self.calls), (2, []))
+                self.assertIn('NOTHING WAS DONE', said)
+        self.assertEqual(self.run_with('--help')[0], 0)
+
+
+# The program as a process of its own, with a slow `docker` and a slow server command that
+# leave a mark when they start. As root only in name, and with nothing of this machine.
+DRIVER = '''
+import importlib.machinery, importlib.util, os, sys
+loader = importlib.machinery.SourceFileLoader("lock_person", sys.argv[1])
+lock = importlib.util.module_from_spec(importlib.util.spec_from_loader("lock_person", loader))
+loader.exec_module(lock)
+lock.os.geteuid = lambda: 0
+lock.SERVER = [sys.argv[2] + "/compose.py"]
+sys.exit(lock.main(["anna"]))
+'''
+SLOW = '''#!/bin/sh
+here=$(dirname "$0")
+case "$*" in
+  *psql*) cat > /dev/null; echo {person}; exit;;
+  *shell*) half=login; answer="lock-person: off";;
+  *) half=server; answer='{{"phone_sign_ins": 1}}';;
+esac
+touch "$here/$half-started"
+sleep 1
+touch "$here/$half-ended"
+echo "$answer"
+'''.format(person=PERSON)
+
+
+class Interrupted(unittest.TestCase):
+    def go(self, *numbers, half='login', listen=True):
+        """Sends the signals to the whole foreground group during one half, as a terminal
+        does, or stops listening. The exit code, what was said, and which halves ended."""
+        with tempfile.TemporaryDirectory(prefix='animus-lock-') as name:
+            folder = Path(name)
+            for program in ('docker', 'compose.py'):
+                (folder / program).write_text(SLOW)
+                (folder / program).chmod(0o755)
+            process = subprocess.Popen([sys.executable, '-c', DRIVER, str(HERE / 'lock-person'), name], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                       text=True, start_new_session=True, env={**os.environ, 'PATH': f'{name}:{os.environ["PATH"]}'})
+            self.addCleanup(process.stdout.close)
+            self.addCleanup(process.wait)
+            self.addCleanup(process.kill)
+            end = time.monotonic() + 20
+            while not (folder / f'{half}-started').exists():
+                self.assertLess(time.monotonic(), end, 'the half never began')
+                time.sleep(0.01)
+            if not listen:
+                process.stdout.close()
+            for number in numbers:
+                os.killpg(process.pid, number)
+                time.sleep(0.1)
+            said = process.stdout.read() if listen else None
+            return process.wait(20), said, [part for part in ('login', 'server') if (folder / f'{part}-ended').exists()]
+
+    def test_a_hang_up_or_a_kill_stops_nothing(self):
+        for number in (signal.SIGHUP, signal.SIGTERM):
+            for half in ('login', 'server'):
+                with self.subTest(number=number, half=half):
+                    code, said, ended = self.go(number, number, half=half)
+                    self.assertEqual((code, ended), (0, ['login', 'server']), said)
+                    self.assertTrue(said.endswith('LOCKED OUT, in the login and at the server.\n'), said)
+
+    def test_ctrl_c_in_the_login_s_half_goes_on_to_the_server_s(self):
+        for numbers in ((signal.SIGINT,), (signal.SIGINT, signal.SIGINT, signal.SIGHUP)):
+            code, said, ended = self.go(*numbers)
+            self.assertEqual(code, 1, said)
+            self.assertIn('server', ended)
+            self.assertIn('FAILED: stopped by hand', said)
+            self.assertIn('done: phone_sign_ins 1', said)
+            self.assertTrue(said.splitlines()[-1].startswith('NOT FINISHED. The person can sign in again'), said)
+
+    def test_ctrl_c_in_the_server_s_half_is_not_finished(self):
+        code, said, ended = self.go(signal.SIGINT, half='server')
+        self.assertEqual(code, 1, said)
+        self.assertIn('login', ended)
+        self.assertTrue(said.splitlines()[-1].startswith('NOT FINISHED. No new sign-in'), said)
+
+    def test_nobody_listens_any_more(self):
+        self.assertEqual(self.go(listen=False)[::2], (0, ['login', 'server']))
+        self.assertEqual(self.go(signal.SIGHUP, listen=False)[::2], (0, ['login', 'server']))
+        code, _, ended = self.go(signal.SIGINT, listen=False)
+        self.assertEqual((code, 'server' in ended), (1, True))
 
 
 if __name__ == '__main__':

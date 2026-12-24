@@ -9,16 +9,17 @@ PERSON is the name they sign in with, or their ID at the login. Two halves, in t
    every new sign-in.
 2. The server ends what it gave them: phones, API tokens, connected apps, open pages.
 
-If the first half fails, the second runs all the same. Unless the last line begins with
+If the first half fails, the second runs all the same. Once the halves have begun, a lost
+connection doesn't stop them, and Ctrl-C only ends the half it meets. Unless the last line begins with
 LOCKED OUT it isn't finished: run it again, as often as you like. It never shows a name, an
 ID or a token.
 
-Exit 0: both halves are done. 1: not finished, or nobody has this name.
+Exit 0: both halves are done. 1: not finished, or nobody has this name. 2: not one name.
 """
-import argparse
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import uuid
@@ -50,10 +51,24 @@ class Failed(Exception):
     """A reason in fixed words; never a name, an ID or a token."""
 
 
-def output_of(command, limit, runner, text=None):
-    """What a command printed, its errors, and whether it ended well."""
+class Nobody(Failed):
+    """The login answered, and has no such person."""
+
+
+def say(text):
+    """Prints, also when nobody listens any more: the work goes on without words."""
     try:
-        result = runner(command, input=text, capture_output=True, text=True, errors='replace', timeout=limit)
+        print(text, flush=True)
+    except OSError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+
+
+def output_of(command, limit, runner, text=None):
+    """What a command printed, its errors, and whether it ended well. It runs in a session
+    of its own, so a closed terminal or Ctrl-C there reaches only this program."""
+    given = {'stdin': subprocess.DEVNULL} if text is None else {'input': text}
+    try:
+        result = runner(command, **given, capture_output=True, text=True, errors='replace', timeout=limit, start_new_session=True)
     except subprocess.TimeoutExpired:
         raise Failed(f'no answer within {limit} seconds') from None
     except (OSError, subprocess.SubprocessError):
@@ -77,7 +92,7 @@ def switch_off(person, runner):
     printed, _, fine = output_of(['docker', 'exec', '-e', f'WHO={person}', LOGIN, 'ak', 'shell', '-c', SWITCH_OFF], LOGIN_LIMIT, runner)
     said = [line for line in printed.splitlines() if line.startswith('lock-person: ')]
     if fine and said == ['lock-person: nobody']:
-        raise Failed('the login knows nobody with this ID')
+        raise Nobody('the login knows nobody with this ID')
     if not fine or said != ['lock-person: off']:
         raise Failed("the login didn't confirm it; is its worker running?")
 
@@ -99,54 +114,76 @@ def end_access(person, runner):
     return ', '.join(f'{kind} {number}' for kind, number in counts.items())
 
 
+def half(work, person, runner):
+    """What one half says, and why it failed, or None. Ctrl-C counts as a failure."""
+    def once(*_):
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        raise KeyboardInterrupt
+    try:
+        try:
+            signal.signal(signal.SIGINT, once)
+            return work(person, runner), None
+        finally:
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+    except Failed as error:
+        return None, error
+    except KeyboardInterrupt:
+        return None, Failed('stopped by hand')
+    except Exception:  # Whatever it is, the other half still has to run.
+        return None, Failed('something unexpected happened')
+
+
 def lock(who, runner):
     try:
         person = str(uuid.UUID(who)) if re.fullmatch('[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}', who) else look_up(who, runner)
     except (Failed, ValueError) as error:
-        print(f"NOT LOCKED OUT. Nothing was done: the name can't be looked up, {error if isinstance(error, Failed) else 'the answer makes no sense'}.\n"
-              "Run it with the person's ID instead of the name; the server's half works without the login.")
+        say(f"NOT LOCKED OUT. Nothing was done: the name can't be looked up, {error if isinstance(error, Failed) else 'the answer makes no sense'}.\n"
+            "Run it with the person's ID instead of the name; the server's half works without the login.")
         return 1
     if person is None:
-        print('NOBODY HAS THIS NAME. Nothing was done. Capital letters count.')
+        say('NOBODY HAS THIS NAME. Nothing was done. Capital letters count.')
         return 1
-    failed = []
-    print('1 of 2: switching the person off in the login ...', flush=True)
-    try:
-        switch_off(person, runner)
-        print('  done: no new sign-in, and what was open at the login has ended.', flush=True)
-    except Failed as error:
-        failed.append('the login')
-        print(f'  FAILED: {error}.', flush=True)
-    print('2 of 2: ending their access at the server ...', flush=True)
-    try:
-        print(f'  done: {end_access(person, runner)}', flush=True)
-    except Failed as error:
-        failed.append('the server')
-        print(f'  FAILED: {error}.', flush=True)
-    if failed == ['the login']:
-        print('NOT FINISHED. The person can sign in again at any moment. Start the login, then run this again.')
-    elif failed == ['the server']:
-        print("NOT FINISHED. No new sign-in, but a phone or app that is signed in goes on. Run this again.")
-    elif failed:
-        print('NOT FINISHED. Neither half worked, so nothing is locked. Close the door, then run this again.')
+    # From here on nothing but the end of both halves ends this program.
+    for number in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+        signal.signal(number, signal.SIG_IGN)
+    say('1 of 2: switching the person off in the login ...')
+    _, login = half(switch_off, person, runner)
+    say(f'  FAILED: {login}.' if login else '  done: no new sign-in, and what was open at the login has ended.')
+    say('2 of 2: ending their access at the server ...')
+    ended, server = half(end_access, person, runner)
+    say(f'  FAILED: {server}.' if server else f'  done: {ended}')
+    if not login and not server:
+        say('LOCKED OUT, in the login and at the server.')
+    elif isinstance(login, Nobody) and server:
+        say('NOT FINISHED. The login knows nobody with this ID, and the server did nothing. Look at the ID, then run this again.')
+    elif isinstance(login, Nobody):
+        say('NOT FINISHED. The server ended the access of this ID, but the login knows nobody with it. '
+            'Run this again with the name they sign in with, unless the person was deleted there.')
+    elif login and server:
+        say('NOT FINISHED. Neither half worked, so nothing is locked. Close the door, then run this again.')
+    elif login:
+        say('NOT FINISHED. The person can sign in again at any moment. See that the login runs, then run this again.')
     else:
-        print('LOCKED OUT, in the login and at the server.')
-    return 1 if failed else 0
+        say('NOT FINISHED. No new sign-in, but a phone or app that is signed in goes on. Run this again.')
+    return 1 if login or server else 0
 
 
 def main(argv=None, runner=subprocess.run):
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('person', help='the name they sign in with, or their ID at the login')
-    who = parser.parse_args(argv).person
-    if not 0 < len(who) <= 150 or not who.isprintable():
-        parser.error('this is no name')
+    given = sys.argv[1:] if argv is None else argv
+    if given in (['-h'], ['--help']):
+        say(__doc__.strip())
+        return 0
+    # Not argparse: it repeats what it doesn't understand, and that may be part of a name.
+    if len(given) != 1 or not 0 < len(given[0]) <= 150 or not given[0].isprintable() or given[0].startswith('-'):
+        say('NOTHING WAS DONE. Give exactly one name or ID, in quotes if it has a space: ops/lock-person PERSON')
+        return 2
     if os.geteuid() != 0:
-        print('NOTHING WAS DONE: run this as root on the machine.')
+        say('NOTHING WAS DONE: run this as root on the machine.')
         return 1
     try:
-        return lock(who, runner)
+        return lock(given[0], runner)
     except KeyboardInterrupt:
-        print('\nSTOPPED, SO NOT FINISHED. Run it again.')
+        say('\nSTOPPED. Nothing was done.')
         return 1
 
 
