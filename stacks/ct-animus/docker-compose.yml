@@ -172,6 +172,9 @@ services:
       HUB_ALKION_SYNC_OIDC_ISSUER: ${ALKION_SYNC_OIDC_ISSUER:-http://${LOGIN_FQDN}/application/o/alkion-lan/}
       # The address of the account pages. Unset: no pages, no tokens.
       HUB_PUBLIC_ORIGIN: ${HUB_PUBLIC_ORIGIN:-}
+      # Where the app gets its token: "oidc" from the login, "oidc_code" from this
+      # server. A server image from before this setting ignores it.
+      HUB_ALKION_SYNC_SIGN_IN: ${ALKION_SYNC_SIGN_IN:-oidc}
     # Independently retained control, never restored from the stack/bundle.
     env_file: [/etc/animus-control/recovery.env]
     ports: ["${CT_IPV4}:8095:8095"]

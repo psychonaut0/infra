@@ -30,6 +30,7 @@ PLACEHOLDER_POLICY = "never-emitted"
 GATE_NETWORK = {"name": "ct-animus_gate", "internal": True, "driver_opts": {
     "com.docker.network.bridge.name": "br-animus-gate",
     "com.docker.network.bridge.gateway_mode_ipv4": "isolated"}}
+SIGN_IN_WAYS = ("oidc", "oidc_code")
 PROVIDER_CLIENTS = ("api", "migrate")  # These two ask the login.
 
 
@@ -153,6 +154,21 @@ def sent_policy(path=ROOT / "blueprints" / "alkion-lan.yaml"):
     return labels.pop()
 
 
+def validate_sign_in(api, operator, values, policy):
+    """The server's own start rules for how the app signs in, as far as the files show them."""
+    way = values.get("ALKION_SYNC_SIGN_IN", "oidc")
+    require(way in SIGN_IN_WAYS, "ALKION_SYNC_SIGN_IN must be oidc or oidc_code")
+    require(api.get("HUB_ALKION_SYNC_SIGN_IN") == way and "HUB_ALKION_SYNC_SIGN_IN" not in operator,
+            "the API, and only the API, gets the app's way to sign in")
+    if way == "oidc_code":
+        require(values.get("HUB_PUBLIC_ORIGIN") and api.get("HUB_PUBLIC_ORIGIN") == values["HUB_PUBLIC_ORIGIN"],
+                "ALKION_SYNC_SIGN_IN=oidc_code needs the public address")
+        require(PLACEHOLDER_POLICY not in str(policy.get("policy_id", PLACEHOLDER_POLICY)),
+                "ALKION_SYNC_SIGN_IN=oidc_code needs the real strong policy, not the placeholder")
+        require(policy.get("issuer") == api.get("HUB_ALKION_SYNC_OIDC_ISSUER") and policy.get("client_id") == api.get("HUB_ALKION_SYNC_OIDC_CLIENT_ID"),
+                "ALKION_SYNC_SIGN_IN=oidc_code needs a strong policy for the sync's own login and client")
+
+
 def validate_address(services, values, server, commands, server_policy, commands_policy):
     """The server lives at the old address or at the new one; nothing in between."""
     old = "http://" + values["LOGIN_FQDN"]
@@ -160,6 +176,7 @@ def validate_address(services, values, server, commands, server_policy, commands
     api, operator = (services[name]["environment"] for name in ("api", "migrate"))
     public = values.get("HUB_PUBLIC_ORIGIN")
     callback = values.get("ACCOUNT_RETURN_ADDRESS")
+    validate_sign_in(api, operator, values, server_policy)
     if public is None:
         # A server image from before the two extra settings has neither of them.
         require(server in (provider_at(old, {}), provider_at(old, recorded)),
@@ -384,7 +401,8 @@ def validate(env_path, synthetic=False, inspect_image=False, recovery_path=CONTR
     if inspect_image:
         inspect_images(values, clean_env)
     print("PASS: secret-safe Compose; server at the "
-          + ("PUBLIC" if "HUB_PUBLIC_ORIGIN" in values else "OLD") + " address, commands at the old one, same person and policy (no proof/runtime qualification)")
+          + ("PUBLIC" if "HUB_PUBLIC_ORIGIN" in values else "OLD") + " address, commands at the old one, same person and policy (no proof/runtime qualification); the app's sign-in: "
+          + values.get("ALKION_SYNC_SIGN_IN", "oidc"))
     return config
 
 
@@ -794,6 +812,7 @@ def address_self_test(values, write, put, *, validate_now, files, old_trust, new
             require(str(reason) == "STRONG_AUTH_POLICY_FILE: policy_id is not the label that the login's setup sends", "wrong refusal of a policy label")
             continue
         raise ValueError("a policy label that the login never sends was accepted")
+    sign_in_self_test(values, state, validate_now, public, before, after)
     # And settings that Compose could get wrong on its own.
     config = accepted(*after)
     documents = (new, old, real_new, real_old)
@@ -815,6 +834,62 @@ def address_self_test(values, write, put, *, validate_now, files, old_trust, new
         raise ValueError("negative address wiring case unexpectedly accepted")
     accepted(*before)
     print(f"PASS: old address (3 forms) and new address accepted; {len(faults)} half-way states and {len(wiring)} wiring faults refused")
+
+
+def sign_in_self_test(values, state, validate_now, public, before, after):
+    """How the app signs in: without the line as before, and each wrong state by its reason."""
+    def given():
+        services = validate_now()["services"]
+        require("HUB_ALKION_SYNC_SIGN_IN" not in services["migrate"]["environment"], "the commands got the app's way to sign in")
+        return services["api"]["environment"]["HUB_ALKION_SYNC_SIGN_IN"]
+    def with_way(base, way):
+        return ({**base[0], "ALKION_SYNC_SIGN_IN": way}, *base[1:])
+    code = with_way(after, "oidc_code")
+    for arguments, way in ((before, "oidc"), (after, "oidc"), (with_way(before, "oidc"), "oidc"), (with_way(after, "oidc"), "oidc"), (code, "oidc_code")):
+        state(*arguments)
+        require(given() == way, "the server got another way to sign in than the settings say")
+    def changed(index, value):
+        return (*code[:index], value, *code[index + 1:])
+    word, address = "ALKION_SYNC_SIGN_IN must be oidc or oidc_code", "ALKION_SYNC_SIGN_IN=oidc_code needs the public address"
+    placeholder = "ALKION_SYNC_SIGN_IN=oidc_code needs the real strong policy, not the placeholder"
+    other = "ALKION_SYNC_SIGN_IN=oidc_code needs a strong policy for the sync's own login and client"
+    real = after[3]
+    faults = [(with_way(base, wrong), word) for base in (before, after) for wrong in ("steps", "none", "OIDC", "oidc-code", "oidc_code ", "oidc,oidc_code", "true")]
+    faults += [(with_way(before, "oidc_code"), address),
+               (changed(0, {key: value for key, value in code[0].items() if key != "HUB_PUBLIC_ORIGIN"}), address),
+               (changed(3, before[3]), placeholder), (changed(3, {key: value for key, value in real.items() if key != "policy_id"}), placeholder),
+               (changed(3, {**real, "client_id": "other"}), other), (changed(3, {key: value for key, value in real.items() if key != "client_id"}), other),
+               (changed(3, {**real, "issuer": before[1]["issuer"]}), other), (changed(3, {**real, "issuer": real["issuer"].replace("alkion-lan", "other")}), other)]
+    for arguments, reason in faults:
+        state(*arguments)
+        try:
+            validate_now()
+        except Refused as refusal:
+            require(str(refusal) == reason, "wrong refusal of the app's way to sign in: " + str(refusal))
+            continue
+        raise ValueError("a wrong way for the app to sign in was accepted")
+    # An empty value never counts as "not set", and Compose can't hand over something else.
+    state(*with_way(after, ""))
+    try:
+        validate_now()
+    except Refused:
+        pass
+    else:
+        raise ValueError("an empty way to sign in was accepted")
+    state(*code)
+    services = validate_now()["services"]
+    api, operator = (services[name]["environment"] for name in ("api", "migrate"))
+    validate_sign_in(api, operator, values, real)
+    wiring = [({**api, "HUB_ALKION_SYNC_SIGN_IN": "oidc"}, operator), ({key: value for key, value in api.items() if key != "HUB_ALKION_SYNC_SIGN_IN"}, operator),
+              (api, {**operator, "HUB_ALKION_SYNC_SIGN_IN": "oidc_code"}), ({**api, "HUB_PUBLIC_ORIGIN": ""}, operator), ({**api, "HUB_ALKION_SYNC_OIDC_CLIENT_ID": "other"}, operator)]
+    for pair in wiring:
+        try:
+            validate_sign_in(*pair, values, real)
+        except Refused:
+            continue
+        raise ValueError("a wrong wiring of the app's way to sign in was accepted")
+    state(*after)
+    print(f"PASS: the app's sign-in: no line, oidc and oidc_code accepted; {len(faults) + 1} wrong settings and {len(wiring)} wiring faults refused")
 
 
 if __name__ == "__main__":

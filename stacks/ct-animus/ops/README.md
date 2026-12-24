@@ -108,7 +108,7 @@ python3 check-config.py --inspect-image
 systemctl start animus-stack.service
 ```
 
-The four `HUB_ALKION_SYNC_*` settings and their `.env` keys may stay set:
+The `HUB_ALKION_SYNC_*` settings and their `.env` keys may stay set:
 `native-workout-v1` ignores them. `check-config.py` refuses a profile that differs
 between the two files; if one is started anyway, the post-start gate drains the
 response owners and latches stop-intent.

@@ -55,7 +55,8 @@ accepted for rollback. Under `alkion-sync-v1` the API refuses to start without
 the last two to the `alkion-lan` provider, at the old address unless
 `ALKION_SYNC_OIDC_ISSUER` names the public one; `check-config.py` checks the server ID
 and name rules and that issuer and client ID equal the registry provider.
-`native-workout-v1` ignores all four, so they stay set after a
+`HUB_ALKION_SYNC_SIGN_IN` is [a choice](#the-apps-sign-in) with a default.
+`native-workout-v1` ignores all five, so they stay set after a
 [rollback](ops/README.md#profile-change-and-rollback).
 
 ## Host reservation, offline creation and containment
@@ -660,8 +661,9 @@ connections for some seconds:
 /usr/local/lib/animus-door/door.py open
 ```
 
-An app of the older kind can't sign in while it is closed, nor renew its token. So going back
-to one: open the address first. An installed `door.py` from before 2026-12-24 doesn't know the
+Close it only when [the app's sign-in](#the-apps-sign-in) is `oidc_code` and works. With `oidc`
+nobody can sign in in the app while it is closed, nor renew a token. So going back to `oidc`:
+open the address first. An installed `door.py` from before 2026-12-24 doesn't know the
 line and refuses the file: take the line out before going back to such a version.
 
 ### The server's address
@@ -682,6 +684,36 @@ mixture:
 recorded under that name. An extra setting of a provider is left out, never empty: the
 server refuses to start with an empty one. After a change of `ACCOUNT_RETURN_ADDRESS` the
 login's setup is applied once by hand, and the drift check shows the result.
+
+### The app's sign-in
+
+`ALKION_SYNC_SIGN_IN` in `.env` says where the app gets its token. The server gets it as
+`HUB_ALKION_SYNC_SIGN_IN`.
+
+| Value | What happens |
+| --- | --- |
+| no such line, or `oidc` | The app gets its token from the login and renews it there. As before |
+| `oidc_code` | The app signs in at the login, but gets its token from the server and renews it there. The server's sync no longer takes a token of the login |
+
+`oidc_code` needs the public address, and a real strong policy that names the sync's own login
+and client. Otherwise the server doesn't start; `check-config.py` says so before. It also needs
+a server image that knows the setting: an older one ignores it and stays with `oidc`.
+
+**To switch it on:** write `ALKION_SYNC_SIGN_IN=oidc_code` into `.env`, then
+
+```sh
+python3 check-config.py --inspect-image   # one line that ends with "the app's sign-in: oidc_code"
+systemctl stop animus-stack.service
+systemctl start animus-stack.service
+```
+
+If the check refuses, nothing has changed yet. Every phone then asks once for a new sign-in and
+needs an Alkion that knows this way. What it recorded stays on it.
+
+**To switch it back:** the same with `oidc`, or without the line, and sign in again.
+**First** look whether [the login's token address](#the-logins-token-address) was closed since. If
+`door.py check` says `closed`, set `LOGIN_TOKEN_ADDRESS=open` and run `door.py open` **before**
+changing this setting; otherwise nobody can sign in the old way.
 
 ### Checks
 
