@@ -494,11 +494,14 @@ use its secret-safe event views and external health checks for diagnosis.
 
 ## Stock Caddy, DNS and private reachability
 
-This is the old way, inside the house. The public names don't use it. Once the phone uses
-the public address, `auth.lan` answers only on the Proxmox host. The client checks below
-then fail from everywhere else, and that is right.
+Since the server has public names, both old names are closed in the home proxy.
+`hub.lan` answers only `GET` and `HEAD` of `/healthz`, for the home monitor. `auth.lan`
+answers only proxmoxmain (`192.168.3.2`), for the owner's commands and the admin pages.
+Everything else gets the proxy's 403. So the rest of this section about clients at home
+and on the tailnet applies only to the time before. To go back to the old address, put
+the home proxy's earlier settings back first.
 
-Use the existing CLI for each temporary `.lan` name, with private operator values:
+The names were first added with the existing CLI, with private operator values:
 
 ```sh
 infra dns add "$API_LAN_HOST" "http://${CT_IPV4}:8095"
@@ -506,9 +509,9 @@ infra dns add "$LOGIN_LAN_HOST" "http://${CT_IPV4}:9000"
 infra dns ls
 ```
 
-The login name's block is now the reviewed `auth.lan` edge described under
-[owner-commissioning profile](#owner-commissioning-profile); `infra dns ls`
-reports it as raw. Never re-add it with `infra dns add`.
+Both blocks are reviewed rules now (the login's is described under
+[owner-commissioning profile](#owner-commissioning-profile)); `infra dns ls` reports
+them as raw. Never re-add either with `infra dns add`: that would open it again.
 
 At the old address the names in the API trust registry, Authentik base URL and clients
 must match exactly; for the public one see [the server's address](#the-servers-address).
@@ -531,8 +534,8 @@ on both Wi-Fi and remote tailnet; do not assume MagicDNS or an IP route provides
 Record how to undo temporary hosts/resolver entries; the public address needs none.
 
 Run `check-private.sh` with exported `API_FQDN`, `LOGIN_FQDN`, `PROXY_IPV4`,
-`OIDC_SLUG` separately from LAN and remote clients. It uses the actual resolver,
-not a forced IP override. Container discovery/UserInfo also needs a separate
+`OIDC_SLUG`. It uses the actual resolver, not a forced IP override. It asks the login
+at the old address, so with that closed it passes only on proxmoxmain. Container discovery/UserInfo also needs a separate
 probe using the same Docker network/resolver, since the scratch API has no shell.
 Prove central Caddy reaches both upstreams, an unrelated LAN client cannot reach
 8095/9000 directly, only intended admin/backup sources reach SSH, and no database
@@ -714,16 +717,17 @@ source changes. Selecting the profile is a separate, owner-approved operator ste
   method-override headers, `/if/user/`, `/api/v3/authenticators/*` (own and
   admin), `/api/v3/core/tokens/*`, the user recovery, recovery-email,
   set-password, set-password-hash, impersonate and switch actions, client
-  registration, `/setup` and every flow outside the bound set. For any source it
-  forwards only the exact raw URIs of authorize, token, revoke, UserInfo,
+  registration, `/setup` and every flow outside the bound set. Only for proxmoxmain
+  (`192.168.3.2`) it forwards the exact raw URIs of authorize, token, revoke, UserInfo,
   `alkion-lan` discovery and JWKS, the `animus-lan-normal` and
   `animus-lan-authorization` interface and executor, the flow cancel view (GET
   `/flows/-/cancel/`, which restarts a login) and `/static/dist/` assets.
   Owners cannot sign out of Authentik in the browser: the invalidation flows,
   end-session and the client websocket stay refused for them, so the operator
   deletes their sessions when needed.
-  Everything else gets a 403 marked `X-Animus-Auth-Edge`. Apply it only after
-  owner enrollment, because it also refuses the enrollment flow.
+  Everything else, and every request from another source, gets a 403 marked
+  `X-Animus-Auth-Edge`. Apply it only after owner enrollment, because it also refuses
+  the enrollment flow.
 - **Operator access.** The admin interface, admin API, client websocket and the
   stock operator login and logout flows are forwarded only for connections from
   proxmoxmain (`192.168.3.2`), the existing root-only operator path. Use an SSH

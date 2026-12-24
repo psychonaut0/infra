@@ -121,26 +121,41 @@ http://family.lan {
 	}
 }
 
+# Animus at home, closed since it has public names: only the home monitor's question
+# whether the server answers gets through. Everything else of the server is reached
+# by its public name (stacks/ct-animus/README.md, "The door to the internet").
 http://hub.lan {
-	reverse_proxy http://192.168.3.20:8095
+	@health expression `{http.request.method} in ['GET', 'HEAD'] && {http.request.orig_uri} == '/healthz'`
+	route {
+		handle @health {
+			reverse_proxy http://192.168.3.20:8095
+		}
+		handle {
+			header X-Animus-Hub-Edge not-allowed-v1
+			respond "Not allowed at the edge" 403
+		}
+	}
 }
 
 # Animus owner-commissioning edge for Authentik on ct-animus (see
-# stacks/ct-animus/README.md, "Owner-commissioning profile"). Handles run in
-# order and the first match wins:
+# stacks/ct-animus/README.md, "Owner-commissioning profile"). It answers only
+# proxmoxmain (192.168.3.2), the existing root-only operator path, reached
+# through an SSH SOCKS tunnel: the owner's commands take a sign-in at this
+# address, and it works without internet. Phones and browsers sign in at the
+# public name. Handles run in order and the first match wins:
 #  1. Refused for every source, the operator path included: forwarding and
 #     method-override headers, the user settings interface, own and admin
 #     factor management, API tokens/app passwords, recovery, password-set,
 #     impersonation and user-switch actions, client registration, setup, and
 #     every flow outside the bound set.
-#  2. Client routes, any source: only the exact raw URIs that alkion-lan login,
-#     authorization, token, revocation, discovery, JWKS, UserInfo and the
-#     bound flows' interface, executor, cancel (restart) and static assets use.
+#  2. Client routes, only from proxmoxmain: only the exact raw URIs that
+#     alkion-lan login, authorization, token, revocation, discovery, JWKS,
+#     UserInfo and the bound flows' interface, executor, cancel (restart) and
+#     static assets use.
 #     Owners get no Authentik sign-out: the invalidation flows, end-session
 #     and the client websocket stay refused; the operator deletes sessions.
-#  3. Admin interface and API: only connections from proxmoxmain
-#     (192.168.3.2), the existing root-only operator path, reached through an
-#     SSH SOCKS tunnel. Authentik permissions still apply there.
+#  3. Admin interface and API: only connections from proxmoxmain. Authentik
+#     permissions still apply there.
 #  4. Everything else: the marked 403. There is no proxy fallback.
 http://auth.lan {
 	@forged {
@@ -170,6 +185,7 @@ http://auth.lan {
 		}
 	}
 	@client {
+		remote_ip 192.168.3.2/32
 		header !Upgrade
 		expression `{http.request.hostport} == 'auth.lan' && (
 			({http.request.method} == 'GET' && {http.request.orig_uri}.matches('^(/application/o/authorize/|/application/o/userinfo/|/application/o/alkion-lan/[.]well-known/openid-configuration|/application/o/alkion-lan/jwks/|/if/flow/animus-lan-(normal|authorization)/|/api/v3/flows/executor/animus-lan-(normal|authorization)/|/flows/-/cancel/)([?].*)?$')) ||
