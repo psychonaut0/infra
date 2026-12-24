@@ -675,7 +675,8 @@ def main():
         stage, check, failed = Stage(options.prefix, options.range, Path(folder)), Check(), False
         try:
             stage.up()
-            for step in (check_open, check_closed, check_sender, check_forged, check_tricks, check_sizes, check_reach, check_containers, check_token_address, check_logs):
+            for step in (check_open, check_closed, check_sender, check_forged, check_tricks, check_sizes, check_reach, check_containers, check_logs,
+                         check_token_address):  # Last: it makes the gate anew, and the log check needs everything before.
                 if not options.only or options.only in step.__name__:
                     failed |= step(stage, check)
         finally:

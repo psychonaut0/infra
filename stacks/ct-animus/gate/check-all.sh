@@ -1,5 +1,5 @@
 #!/bin/bash
-# Every test of the gate, side by side: about two minutes. Needs Docker, no root.
+# Every test of the gate, side by side: about three minutes. Needs Docker, no root.
 # Touches only containers and networks named after the prefix, in 10.233.0.0/16
 # or the range whose first two numbers are given.
 #   gate/check-all.sh [prefix] [first two numbers]
