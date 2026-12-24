@@ -98,13 +98,14 @@ def docker(*args, check=True, text=None):
     return result.stdout.strip()
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--prefix', default='animus-report-check')
-    parser.add_argument('--subnet', default='10.233.200.0/28')
-    args = parser.parse_args()
-    network, database = args.prefix, f'{args.prefix}-db'
-    server, worker = f'{args.prefix}-server', f'{args.prefix}-worker'
+def names(prefix):
+    return f'{prefix}-db', f'{prefix}-server', f'{prefix}-worker'
+
+
+def start_login(prefix, subnet):
+    """A throw-away login whose default flow asks name and password on one page.
+    check-lock-person.py uses it too."""
+    database, server, worker = names(prefix)
     environment = [part for key, value in {
         'AUTHENTIK_SECRET_KEY': 'only-for-this-check-' + 'x' * 40,
         'AUTHENTIK_POSTGRESQL__HOST': database, 'AUTHENTIK_POSTGRESQL__USER': 'authentik',
@@ -112,6 +113,42 @@ def main():
         'AUTHENTIK_BOOTSTRAP_PASSWORD': PASSWORD, 'AUTHENTIK_BOOTSTRAP_EMAIL': 'owner@example.org',
         'AUTHENTIK_DISABLE_UPDATE_CHECK': 'true', 'AUTHENTIK_ERROR_REPORTING__ENABLED': 'false',
         'AUTHENTIK_DISABLE_STARTUP_ANALYTICS': 'true'}.items() for part in ('-e', f'{key}={value}')]
+    docker('network', 'create', '--internal', '--subnet', subnet, prefix)
+    docker('run', '-d', '--name', database, '--network', prefix, '-e', f'POSTGRES_PASSWORD={PASSWORD}',
+           '-e', 'POSTGRES_USER=authentik', '-e', 'POSTGRES_DB=authentik', POSTGRES)
+    for name, role in ((server, 'server'), (worker, 'worker')):
+        docker('run', '-d', '--name', name, '--network', prefix, '--shm-size', '512m', '--cpus', '3',
+               *environment, AUTHENTIK, role)
+    print('waiting for the login to set itself up', flush=True)
+    deadline = time.time() + 600
+    while True:
+        ready = subprocess.run(['docker', 'exec', database, 'psql', '-At', '-U', 'authentik', '-d', 'authentik',
+                                '-c', "SELECT (SELECT count(*) FROM authentik_flows_flowstagebinding b "
+                                "JOIN authentik_flows_flow f ON f.flow_uuid = b.target_id "
+                                "WHERE f.slug = 'default-authentication-flow') >= 4 AND EXISTS "
+                                "(SELECT 1 FROM authentik_core_user WHERE username = 'akadmin' "
+                                "AND password NOT LIKE '!%')"], capture_output=True, text=True)
+        answering = subprocess.run(['docker', 'exec', server, 'ak', 'healthcheck'], capture_output=True)
+        if ready.stdout.strip() == 't' and answering.returncode == 0:
+            break
+        if time.time() > deadline:
+            raise SystemExit('the login did not come up')
+        time.sleep(5)
+    docker('exec', server, 'ak', 'shell', '-c', ONE_PAGE)
+
+
+def remove_login(prefix):
+    docker('unpause', names(prefix)[0], check=False)
+    docker('rm', '-f', '-v', *names(prefix), check=False)
+    docker('network', 'rm', prefix, check=False)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--prefix', default='animus-report-check')
+    parser.add_argument('--subnet', default='10.233.200.0/28')
+    args = parser.parse_args()
+    database, server, worker = names(args.prefix)
     passed = 0
 
     def expect(name, got, wanted):
@@ -138,29 +175,7 @@ def main():
         return docker('exec', '-i', server, 'python', '-', name, password, code, key, text=VISITOR)
 
     try:
-        docker('network', 'create', '--internal', '--subnet', args.subnet, network)
-        docker('run', '-d', '--name', database, '--network', network, '-e', f'POSTGRES_PASSWORD={PASSWORD}',
-               '-e', 'POSTGRES_USER=authentik', '-e', 'POSTGRES_DB=authentik', POSTGRES)
-        for name, role in ((server, 'server'), (worker, 'worker')):
-            docker('run', '-d', '--name', name, '--network', network, '--shm-size', '512m', '--cpus', '3',
-                   *environment, AUTHENTIK, role)
-        print('waiting for the login to set itself up', flush=True)
-        deadline = time.time() + 600
-        while True:
-            ready = subprocess.run(['docker', 'exec', database, 'psql', '-At', '-U', 'authentik', '-d', 'authentik',
-                                    '-c', "SELECT (SELECT count(*) FROM authentik_flows_flowstagebinding b "
-                                    "JOIN authentik_flows_flow f ON f.flow_uuid = b.target_id "
-                                    "WHERE f.slug = 'default-authentication-flow') >= 4 AND EXISTS "
-                                    "(SELECT 1 FROM authentik_core_user WHERE username = 'akadmin' "
-                                    "AND password NOT LIKE '!%')"], capture_output=True, text=True)
-            answering = subprocess.run(['docker', 'exec', server, 'ak', 'healthcheck'], capture_output=True)
-            if ready.stdout.strip() == 't' and answering.returncode == 0:
-                break
-            if time.time() > deadline:
-                raise SystemExit('the login did not come up')
-            time.sleep(5)
-
-        docker('exec', server, 'ak', 'shell', '-c', ONE_PAGE)
+        start_login(args.prefix, args.subnet)
 
         def wrong(name):
             expect(f'refused: {name}', visit(name, 'wrong'), 'refused password')
@@ -251,9 +266,7 @@ def main():
         expect('a stopped database', counted(), "the login's event list can't be read")
         print(f'passed: {passed} checks')
     finally:
-        docker('unpause', database, check=False)
-        docker('rm', '-f', '-v', server, worker, database, check=False)
-        docker('network', 'rm', network, check=False)
+        remove_login(args.prefix)
 
 
 if __name__ == '__main__':

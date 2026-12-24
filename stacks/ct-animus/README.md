@@ -715,7 +715,9 @@ source changes. Selecting the profile is a separate, owner-approved operator ste
   evaluate application policies, so unredeemed codes and issued refresh tokens
   survive it (Alkion requests `offline_access`; refresh tokens keep the default
   30 days). The kill path is the operator deleting the user's authorization
-  codes, access and refresh tokens and sessions, and deactivating the user.
+  codes, access and refresh tokens and sessions, and deactivating the user:
+  [`ops/lock-person`](ops/README.md#lock-a-person-out), which also ends what the server gave
+  them.
 - **What it opens.** Only the `alkion-lan` public client: authorization code with
   a 43-character S256 challenge and strict redirects only: the Android Dev callback,
   `http://127.0.0.1:43819/callback` and, with `ACCOUNT_RETURN_ADDRESS`, the server's own

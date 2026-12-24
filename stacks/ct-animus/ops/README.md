@@ -446,8 +446,9 @@ ssh ct-animus 'docker exec -e WHO=NAME ct-animus-auth-worker-1 ak shell -c "impo
 ```
 
 Somebody who did get in could also have made a token or connected an app. This ends all
-tokens, connected apps and open account pages, of everybody. The phone's own access and all
-data stay as they are; tokens have to be made again, other apps connected again.
+tokens, connected apps and open account pages, of everybody, and every phone that signed in at
+the server itself. All data stays as it is; tokens have to be made again, other apps
+connected again, those phones signed in again.
 
 ```sh
 /usr/local/lib/animus-backup/compose.py --profile operator run --rm migrate db revoke-access
@@ -457,8 +458,8 @@ data stay as they are; tokens have to be made again, other apps connected again.
 ssh ct-animus /usr/local/lib/animus-backup/compose.py --profile operator run --rm migrate db revoke-access
 ```
 
-It must print one line with `api_tokens`, `app_connections` and `page_sessions`; zeros are
-fine. No such line: nothing was ended, and `REFUSED:` says why, so leave the door closed.
+It must print one line with numbers, `api_tokens`, `app_connections` and `page_sessions` among
+them; zeros are fine. No such line: nothing was ended, and `REFUSED:` says why, so leave the door closed.
 
 **5. Open the door:** `/usr/local/lib/animus-door/door.py open`, or
 `ssh ct-animus /usr/local/lib/animus-door/door.py open`. If you took the names away at
@@ -472,6 +473,50 @@ After nine wrong codes the right one was refused; right after step 3 it was take
 2 the old password was refused and the new one taken, but the open browser and the app's
 token went on; after step 4 neither did. `revoke-access` was not part of that.
 `ops/check-report-events.py` runs steps 2 to 4 again as they stand here.
+
+#### Lock a person out
+
+For one person who must not get in any more: an account in the wrong hands, somebody who left,
+a lost phone whose owner can't remove it. `PERSON` is the name they sign in with, or their ID
+at the login:
+
+```sh
+/opt/stacks/ct-animus/ops/lock-person PERSON
+```
+
+```sh
+ssh ct-animus /opt/stacks/ct-animus/ops/lock-person PERSON
+```
+
+**Switching the person off on Authentik's admin pages is not enough.** Their phone, tokens and
+apps have their access from the server, which doesn't ask the login again: a phone goes on for
+up to a year. The command does both halves, in this order: the login switches the person off
+and ends what is open there; then the server ends their phones, API tokens, connected apps and
+open account pages. Nobody else notices anything. What is already on a phone stays there.
+
+**Only `LOCKED OUT, in the login and at the server.` in the last line means that it is done.**
+It takes about half a minute, longer while a backup runs. Running it again is always safe.
+
+| It says | What to do |
+| --- | --- |
+| `NOT FINISHED. The person can sign in again …` | The login didn't do its half; the server's is done. `docker ps`: does `ct-animus-auth-worker-1` run? Start the login as under [the alarms](#the-alarms), then run it again. If that takes long, [close the door](#close-the-door). |
+| `NOT FINISHED. No new sign-in, but …` | The server didn't do its half; the line above says why. Run it again when that is put right. Until then the phone goes on, so if it can't wait, close the door. If the server doesn't know the person, they never had an account there, and nothing is left to end. If the reason begins with `usage:`, the server is too old for this command: end everybody's access with `revoke-access` as in [step 4 above](#the-password-is-known-or-codes-are-refused). |
+| `NOT FINISHED. Neither half worked …` | Nothing is locked. Close the door first. |
+| `NOT LOCKED OUT. Nothing was done …` | The login's database doesn't answer, so a name can't be looked up. The ID works without it. |
+| `NOBODY HAS THIS NAME …` | Look at the spelling. |
+
+The IDs, to have them at hand before they are needed:
+
+```sh
+docker exec -e PGOPTIONS='-c default_transaction_read_only=on' ct-animus-auth-postgres-1 psql -X -U authentik -d authentik -c "SELECT username, uuid, is_active FROM authentik_core_user WHERE type = 'internal' ORDER BY username"
+```
+
+**After a restore of the login** from an older copy, everybody who was locked out since then is
+switched on again. Run the command for each of them before the door opens
+([step 10 of the restore](../backup/README.md#the-steps)).
+
+To let somebody in again: on Authentik's admin pages, Directory > Users, the person, Activate.
+Nothing old comes back to life; they sign in anew, on each phone too.
 
 #### Names without an account
 
@@ -548,5 +593,7 @@ Closing the door once, as at the switch, shows the public entries with their rea
 ```sh
 python3 ops/test_send_animus_report.py     # the program, offline
 python3 ops/check-report-events.py         # its count, and the guide's commands, in a real Authentik (Docker)
+python3 ops/test_lock_person.py            # locking a person out, offline
+python3 ops/check-lock-person.py           # the same in a real Authentik, with a stand-in for the server (Docker)
 python3 ../ct-mgmt/gatus/check_animus.py   # every alarm in the real Gatus (Docker, PyYAML)
 ```

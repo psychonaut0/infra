@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""Lock one person out, as root on ct-animus (README.md, "Lock a person out").
+
+    ops/lock-person PERSON
+
+PERSON is the name they sign in with, or their ID at the login. Two halves, in this order:
+
+1. The login switches the person off. It also ends what they have open there, and refuses
+   every new sign-in.
+2. The server ends what it gave them: phones, API tokens, connected apps, open pages.
+
+If the first half fails, the second runs all the same. Unless the last line begins with
+LOCKED OUT it isn't finished: run it again, as often as you like. It never shows a name, an
+ID or a token.
+
+Exit 0: both halves are done. 1: not finished, or nobody has this name.
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import uuid
+
+DATABASE = 'ct-animus-auth-postgres-1'
+LOGIN = 'ct-animus-auth-worker-1'
+SERVER = ['/usr/local/lib/animus-backup/compose.py', '--profile', 'operator', 'run', '--rm', 'migrate', 'db', 'revoke-access']
+# Seconds. A login that hangs must not keep the second half waiting for long. The server's
+# command waits while a backup has the databases.
+LOOK_LIMIT, LOGIN_LIMIT, SERVER_LIMIT = 30, 180, 900
+
+# Exactly as written; the login knows its people by this ID, and so does the server.
+QUERY = "SELECT uuid FROM public.authentik_core_user WHERE username = :'who';\n"
+# Saving a person who is switched off makes the login end their sessions and tokens too.
+SWITCH_OFF = '''
+import os
+who = User.objects.filter(uuid=os.environ["WHO"]).first()
+if who is None:
+    print("lock-person: nobody")
+else:
+    who.is_active = False
+    who.save(update_fields=["is_active"])
+    who.refresh_from_db()
+    print("lock-person: " + ("on" if who.is_active else "off"))
+'''
+
+
+class Failed(Exception):
+    """A reason in fixed words; never a name, an ID or a token."""
+
+
+def output_of(command, limit, runner, text=None):
+    """What a command printed, its errors, and whether it ended well."""
+    try:
+        result = runner(command, input=text, capture_output=True, text=True, errors='replace', timeout=limit)
+    except subprocess.TimeoutExpired:
+        raise Failed(f'no answer within {limit} seconds') from None
+    except (OSError, subprocess.SubprocessError):
+        raise Failed("the command for it can't be run") from None
+    return result.stdout, result.stderr, result.returncode == 0
+
+
+def look_up(name, runner):
+    """The person's ID from the login's database, or None for a name nobody has. It answers
+    also while the login itself is stopped."""
+    printed, _, fine = output_of(
+        ['docker', 'exec', '-i', '-e', 'PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout=20000', DATABASE,
+         'psql', '-X', '-q', '-At', '-v', 'ON_ERROR_STOP=1', '-v', f'who={name}', '-U', 'authentik', '-d', 'authentik', '-f', '-'],
+        LOOK_LIMIT, runner, QUERY)
+    if not fine:
+        raise Failed("the login's database doesn't answer")
+    return str(uuid.UUID(printed.strip())) if printed.strip() else None
+
+
+def switch_off(person, runner):
+    printed, _, fine = output_of(['docker', 'exec', '-e', f'WHO={person}', LOGIN, 'ak', 'shell', '-c', SWITCH_OFF], LOGIN_LIMIT, runner)
+    said = [line for line in printed.splitlines() if line.startswith('lock-person: ')]
+    if fine and said == ['lock-person: nobody']:
+        raise Failed('the login knows nobody with this ID')
+    if not fine or said != ['lock-person: off']:
+        raise Failed("the login didn't confirm it; is its worker running?")
+
+
+def end_access(person, runner):
+    """What the server ended, as `kind number` for each kind."""
+    printed, errors, fine = output_of([*SERVER, '--account', person], SERVER_LIMIT, runner)
+    if not fine:
+        # The launcher passes on only fixed words. An ID in them stays out all the same.
+        words = [line for line in errors.splitlines() if re.match('REFUSED: |FAIL: ', line)]
+        raise Failed(words[-1].replace(person, '…')[:300] if words else 'the server refused without a reason')
+    try:
+        counts = json.loads(printed)
+        good = bool(counts) and all(re.fullmatch('[a-z_]{1,40}', kind) and type(number) is int for kind, number in counts.items())
+    except (ValueError, AttributeError):
+        good = False
+    if not good:
+        raise Failed("the server's answer isn't the counts it should be")
+    return ', '.join(f'{kind} {number}' for kind, number in counts.items())
+
+
+def lock(who, runner):
+    try:
+        person = str(uuid.UUID(who)) if re.fullmatch('[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}', who) else look_up(who, runner)
+    except (Failed, ValueError) as error:
+        print(f"NOT LOCKED OUT. Nothing was done: the name can't be looked up, {error if isinstance(error, Failed) else 'the answer makes no sense'}.\n"
+              "Run it with the person's ID instead of the name; the server's half works without the login.")
+        return 1
+    if person is None:
+        print('NOBODY HAS THIS NAME. Nothing was done. Capital letters count.')
+        return 1
+    failed = []
+    print('1 of 2: switching the person off in the login ...', flush=True)
+    try:
+        switch_off(person, runner)
+        print('  done: no new sign-in, and what was open at the login has ended.', flush=True)
+    except Failed as error:
+        failed.append('the login')
+        print(f'  FAILED: {error}.', flush=True)
+    print('2 of 2: ending their access at the server ...', flush=True)
+    try:
+        print(f'  done: {end_access(person, runner)}', flush=True)
+    except Failed as error:
+        failed.append('the server')
+        print(f'  FAILED: {error}.', flush=True)
+    if failed == ['the login']:
+        print('NOT FINISHED. The person can sign in again at any moment. Start the login, then run this again.')
+    elif failed == ['the server']:
+        print("NOT FINISHED. No new sign-in, but a phone or app that is signed in goes on. Run this again.")
+    elif failed:
+        print('NOT FINISHED. Neither half worked, so nothing is locked. Close the door, then run this again.')
+    else:
+        print('LOCKED OUT, in the login and at the server.')
+    return 1 if failed else 0
+
+
+def main(argv=None, runner=subprocess.run):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('person', help='the name they sign in with, or their ID at the login')
+    who = parser.parse_args(argv).person
+    if not 0 < len(who) <= 150 or not who.isprintable():
+        parser.error('this is no name')
+    if os.geteuid() != 0:
+        print('NOTHING WAS DONE: run this as root on the machine.')
+        return 1
+    try:
+        return lock(who, runner)
+    except KeyboardInterrupt:
+        print('\nSTOPPED, SO NOT FINISHED. Run it again.')
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

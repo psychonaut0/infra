@@ -285,7 +285,15 @@ journalctl -u alkion-lan-drift.service -n 3 --no-pager
 Right: the first rows count in the hundreds or thousands, and the check says
 `PASS: alkion-lan matches alkion-lan.yaml`.
 
-**10. The door last, and the two timers:**
+**10. The door last, and the two timers.** First lock people out again: whoever was
+[locked out](../ops/README.md#lock-a-person-out) after this copy was made is switched on in it.
+Do this for each of them, until it says `LOCKED OUT`:
+
+```sh
+ops/lock-person PERSON
+```
+
+Then:
 
 ```sh
 /usr/local/lib/animus-door/door.py open   # "OPEN, connected to Cloudflare. It opens again after a restart."
