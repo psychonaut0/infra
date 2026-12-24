@@ -155,7 +155,7 @@ def lock(who, runner):
     if not login and not server:
         say('LOCKED OUT, in the login and at the server.')
     elif isinstance(login, Nobody) and server:
-        say('NOT FINISHED. The login knows nobody with this ID, and the server did nothing. Look at the ID, then run this again.')
+        say("NOT FINISHED. The login knows nobody with this ID, and the server's half failed. Look at the ID, then run this again.")
     elif isinstance(login, Nobody):
         say('NOT FINISHED. The server ended the access of this ID, but the login knows nobody with it. '
             'Run this again with the name they sign in with, unless the person was deleted there.')

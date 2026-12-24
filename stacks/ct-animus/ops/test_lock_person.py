@@ -86,11 +86,11 @@ class LockPerson(unittest.TestCase):
         self.assertTrue(said.startswith('NOBODY HAS THIS NAME. Nothing was done.'))
 
     def test_a_wrong_id_fails_in_both_halves(self):
-        code, said = self.run_with(PERSON, login=('lock-person: nobody\n', '', 0), server=('', 'REFUSED: unknown account\n', 1))
+        code, said = self.run_with(PERSON, login=('lock-person: nobody\n', '', 0), server=('', 'REFUSED: no such account\n', 1))
         self.assertEqual((code, self.order()), (1, ['login', 'server']))
         self.assertIn('the login knows nobody with this ID', said)
-        self.assertIn('REFUSED: unknown account', said)
-        self.assertTrue(said.splitlines()[-1].startswith('NOT FINISHED. The login knows nobody with this ID, and the server did nothing.'), said)
+        self.assertIn('REFUSED: no such account', said)
+        self.assertTrue(said.splitlines()[-1].startswith('NOT FINISHED. The login knows nobody with this ID, and the server\'s half failed.'), said)
 
     def test_an_id_only_the_server_knows(self):
         code, said = self.run_with(PERSON, login=('lock-person: nobody\n', '', 0))
