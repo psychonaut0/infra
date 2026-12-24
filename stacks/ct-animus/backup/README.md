@@ -232,8 +232,9 @@ Right: `OPEN, revision …`.
 **8. The owner signs in at home and gives the rights back.** The way goes through the
 machine and the Proxmox host. A sign-in on the public page is refused here. Password and code
 app are the ones from the day of the copy, also if you changed them since. If you no longer have
-those, first do [Let somebody in again](../ops/README.md#let-somebody-in-again) for yourself; its
-commands need no sign-in. **On your computer**, in two terminals that stay open:
+those, or the page refuses you, first do
+[Let somebody in again](../ops/README.md#let-somebody-in-again) for yourself; its commands need no
+sign-in. **On your computer**, in two terminals that stay open:
 
 ```sh
 ssh -N -L 43819:127.0.0.1:43819 root@192.168.3.20   # ct-animus
@@ -309,13 +310,12 @@ After any other last line the door stays closed.
 Then everybody who may sign in today, but had something changed since the copy, also before the
 door opens:
 
-- **A new password and a new code app**, because somebody else had the account: the old ones work
-  again. Do all of [Let somebody in again](../ops/README.md#let-somebody-in-again) once more.
+- **A new code app**, for whatever reason, with or without a new password: the old one is back.
+  Do all of [Let somebody in again](../ops/README.md#let-somebody-in-again) once more.
 - **Only a new password**, because somebody else knew it: steps 2 to 4 of
   [The password is known](../ops/README.md#the-password-is-known-or-codes-are-refused) once more.
-- **Locked out and let in again with the old ones**, for example after a lost phone: nothing,
-  except if the copy is from the time in between. Then they are switched off in it, and step 4 of
-  Let somebody in again switches them on.
+- **Locked out and let in again with the old ones**, for example after a lost phone: `lock-person`
+  again, which ends what the copy brought back of that phone, then step 4 of Let somebody in again.
 
 If you did that for yourself in step 8 already, it is done.
 
