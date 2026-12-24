@@ -335,8 +335,9 @@ and Cloudflare's status. With the door closed, `hub public`, `login public` and 
 closed paths are all told; plain HTTP stays green, because Cloudflare refuses it first.
 
 **`login public` alone, both `hub` entries green.** The server answers, but nobody can sign
-in, and the phone doesn't sync. The phone keeps recording. The login is down, or the way to
-it through the gate. Look here:
+in. A phone that signed in at the server itself (`ALKION_SYNC_SIGN_IN=oidc_code`) goes on
+syncing; with `oidc` it doesn't, but keeps recording. The login is down, or the way to it through
+the gate. Look here:
 
 ```sh
 docker ps -a --filter name=ct-animus-auth
