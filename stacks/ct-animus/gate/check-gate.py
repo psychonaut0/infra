@@ -62,6 +62,7 @@ OPEN = [
     (HUB, READ, '/account/tokens/new', PAGE),
     (HUB, READ, f'/account/tokens/{UUID}', PAGE),
     (HUB, ('POST',), f'/account/tokens/{UUID}/remove', PAGE),
+    (HUB, ('POST',), f'/account/phones/{UUID}/remove', PAGE),
     (HUB, ('POST',), '/account/apps', PAGE),
     # An ID may be spelled "new" here, so this address also takes the POST of the next line.
     (HUB, ('GET', 'HEAD', 'POST'), '/account/apps/new', PAGE),
@@ -71,6 +72,7 @@ OPEN = [
     (HUB, READ, ASSET + 'pages.css', FILE),
     (HUB, READ, ASSET + 'pages.js', FILE),
     (HUB, READ, ASSET + 'SpaceGrotesk-Variable.ttf', FILE),
+    (HUB, READ, ASSET + 'SpaceMono-Regular.ttf', FILE),
     (AUTH, LOOK, '/application/o/authorize/', PAGE),
     (AUTH, ('POST',), '/application/o/token/', PAGE),
     (AUTH, LOOK, '/application/o/alkion-lan/.well-known/openid-configuration', PAGE),
@@ -112,6 +114,10 @@ http://auth.example.org/if/flow/animus-lan-normal/ http://api:8095/v1/system/inf
 /alkion-sync/Sign-In/token /alkion-sync/sign_in/token /alkion-sync/signin/token /alkion-sync/sign%2Din/token /alkion-sync/sign-in%2ftoken
 /alkion-sync/sign-in/token/revoke http://hub.example.org/alkion-sync/sign-in/token https://hub.example.org/alkion-sync/sign-in/revoke
 '''.split()
+CLOSED_HUB += ['/account/phones', '/account/phones/', '/account/phones/x', '/account/phones/new', f'/account/phones/{UUID}', f'/account/phones/{UUID}/', f'/account/phones/{UUID}/change',
+               f'/account/phones/{UUID}/remove/', f'/account/phones/{UUID}/remove/x', f'/account/phones/{UUID}/x/remove', f'/account/phones/{UUID}//remove', f'/account/phones//{UUID}/remove',
+               f'/account//phones/{UUID}/remove', f'//account/phones/{UUID}/remove', '/account/phones//remove', '/account/phones/remove', '/account/phones/../remove', f'/account/phones/{UUID}/Remove',
+               f'/account/phones/{UUID}/removex', f'/account/phones/{UUID}%2fremove', f'/account/phones/{"a" * 65}/remove', f'/account/phone/{UUID}/remove']
 # Endings and spellings beside each address of the app's sign-in.
 CLOSED_HUB += [address + end for address in SIGN_IN for end in ('/', '//', '/.', '/..', '/x', 's', '.json', ';', ';a=1', '&x', '%00', '%0a', '%20', '%2f', '%3F', '%3Fx=1',
                                                                  '#x', '?x#y', '?"x"', '?\u00e9', '\\\\')]

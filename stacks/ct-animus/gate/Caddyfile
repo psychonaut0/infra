@@ -185,7 +185,7 @@
 			@pages expression `
 				({http.request.method} in ['GET', 'HEAD'] && {http.request.orig_uri}.matches('^(/account|/account/developers|/account/remove-all|/account/tokens/new|/account/tokens/[A-Za-z0-9_-]{1,64}|/account/apps/new|/account/apps/[A-Za-z0-9_-]{1,64}(/change)?|/oauth/authorize)([?][!$-~]*)?$')) ||
 				({http.request.method} == 'GET' && {http.request.orig_uri}.matches('^/account/(sign-in|callback)([?][!$-~]*)?$')) ||
-				({http.request.method} == 'POST' && {http.request.orig_uri}.matches('^(/account/sign-out|/account/remove-all|/account/tokens|/account/tokens/[A-Za-z0-9_-]{1,64}/remove|/account/apps|/account/apps/[A-Za-z0-9_-]{1,64}(/remove)?|/oauth/authorize)([?][!$-~]*)?$'))`
+				({http.request.method} == 'POST' && {http.request.orig_uri}.matches('^(/account/sign-out|/account/remove-all|/account/tokens|/account/tokens/[A-Za-z0-9_-]{1,64}/remove|/account/phones/[A-Za-z0-9_-]{1,64}/remove|/account/apps|/account/apps/[A-Za-z0-9_-]{1,64}(/remove)?|/oauth/authorize)([?][!$-~]*)?$'))`
 			@sync expression `
 				({http.request.method} in ['GET', 'HEAD'] && {http.request.orig_uri}.matches('^/[.]well-known/alkion-sync([?][!$-~]*)?$')) ||
 				({http.request.method} == 'GET' && {http.request.orig_uri}.matches('^/alkion-sync/v1/(session|feed|listing)([?][!$-~]*)?$')) ||
