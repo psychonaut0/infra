@@ -678,7 +678,14 @@ def main():
     parser.add_argument('--prefix', default='animus-gate-check')
     parser.add_argument('--range', default='10.233.0.0/16', help='a free private range for the test networks')
     parser.add_argument('--only', help='run only checks whose name contains this')
+    parser.add_argument('--closed-file', type=Path, help='more addresses of the server that must be closed, one per line; {UUID} stands for an ID')
     options = parser.parse_args()
+    if options.closed_file:
+        more = [line.strip().replace('{UUID}', UUID) for line in options.closed_file.read_text().splitlines() if line.strip() and not line.startswith('#')]
+        if not more or not all(line.startswith('/') for line in more):
+            parser.error('--closed-file needs addresses that begin with /')
+        CLOSED_HUB.extend(more)
+        print(f'{len(more)} more closed addresses from {options.closed_file.name}')
     with tempfile.TemporaryDirectory(prefix='animus-gate-') as folder:
         stage, check, failed = Stage(options.prefix, options.range, Path(folder)), Check(), False
         try:
