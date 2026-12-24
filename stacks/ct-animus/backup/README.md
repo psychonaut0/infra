@@ -32,7 +32,7 @@ which come from their archives and this repository, and the login's files in `/d
 
 You need the four files, from `/var/backup-export/ct-animus/` on proxmoxmain or from the
 [nightly snapshot](../../../docs/recovery.md) (`host-cfg-main/ct-animus/`), the owner's
-password and code app, and about an hour. All commands run **as root on ct-animus, in
+password and code app of the day of the copy, and about an hour. All commands run **as root on ct-animus, in
 `/opt/stacks/ct-animus`**, unless it says "on your computer". Steps 5, 7 and 8 can each be
 run again. A command that was refused says why.
 
@@ -231,8 +231,9 @@ Right: `OPEN, revision …`.
 
 **8. The owner signs in at home and gives the rights back.** The way goes through the
 machine and the Proxmox host. A sign-in on the public page is refused here. Password and code
-app are the ones from the day of the copy, also if you changed them since. **On your
-computer**, in two terminals that stay open:
+app are the ones from the day of the copy, also if you changed them since. If you no longer have
+those, first do [Let somebody in again](../ops/README.md#let-somebody-in-again) for yourself; its
+commands need no sign-in. **On your computer**, in two terminals that stay open:
 
 ```sh
 ssh -N -L 43819:127.0.0.1:43819 root@192.168.3.20   # ct-animus
@@ -286,9 +287,10 @@ journalctl -u alkion-lan-drift.service -n 3 --no-pager
 Right: the first rows count in the hundreds or thousands, and the check says
 `PASS: alkion-lan matches alkion-lan.yaml`.
 
-**10. The door last, and the two timers.** First lock people out again: whoever was
-[locked out](../ops/README.md#lock-a-person-out) after this copy was made is switched on in it.
-Do this for each of them, until it says `LOCKED OUT`:
+**10. The door last, and the two timers.** **The copy brings back the login of its own day:
+who was switched on, and which password and code app they had.** Go through everybody for whom
+that changed since, yourself too. First, whoever is [locked out](../ops/README.md#lock-a-person-out)
+today, or was deleted in the login since. Do this for each of them, until it says `LOCKED OUT`:
 
 ```sh
 ops/lock-person PERSON
@@ -304,13 +306,18 @@ For two kinds of people it can't say that, and the door may open all the same:
 
 After any other last line the door stays closed.
 
-Then replace old passwords again. **The copy brings back the passwords and code apps of its own
-day.** For everybody whose password or code app was changed after it because somebody else knew
-it, yours too, the old one works again. Do it once more before the door opens: all of
-[Let somebody in again](../ops/README.md#let-somebody-in-again) if the code app was changed as
-well, or else steps 2 to 4 of
-[The password is known](../ops/README.md#the-password-is-known-or-codes-are-refused). Whoever
-shall stay locked out needs nothing more.
+Then everybody who may sign in today, but had something changed since the copy, also before the
+door opens:
+
+- **A new password and a new code app**, because somebody else had the account: the old ones work
+  again. Do all of [Let somebody in again](../ops/README.md#let-somebody-in-again) once more.
+- **Only a new password**, because somebody else knew it: steps 2 to 4 of
+  [The password is known](../ops/README.md#the-password-is-known-or-codes-are-refused) once more.
+- **Locked out and let in again with the old ones**, for example after a lost phone: nothing,
+  except if the copy is from the time in between. Then they are switched off in it, and step 4 of
+  Let somebody in again switches them on.
+
+If you did that for yourself in step 8 already, it is done.
 
 Then:
 

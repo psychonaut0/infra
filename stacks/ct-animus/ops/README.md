@@ -346,7 +346,8 @@ curl -s -o /dev/null -w '%{http_code}\n' "http://$(docker port ct-animus-auth-se
 
 - A container has exited or isn't `healthy`: wait five minutes after a start, it may only be
   slow. Then `systemctl restart animus-stack.service`, never a `docker restart`. That takes
-  up to ten minutes and stops the server meanwhile. If it fails:
+  up to ten minutes and stops the server meanwhile. It starts only when the login answers, so if
+  the login stays broken, phones that still synced stop too. If it fails:
   [these three commands](#initial-adoption-and-routine-commands).
 - All three are healthy, but the second command doesn't say `200`: the login's setup is
   damaged. `systemctl start alkion-lan-drift.service`, then
@@ -517,9 +518,9 @@ docker exec -e PGOPTIONS='-c default_transaction_read_only=on' ct-animus-auth-po
 ```
 
 **After a restore of the login** from an older copy, everybody who was locked out since then is
-switched on again. Run the command for each of them before the door opens
-([step 10 of the restore](../backup/README.md#the-steps)). Old passwords and code apps are back too:
-whoever was let in again with new ones since then needs new ones once more, as below.
+switched on again, and old passwords and code apps are back.
+[Step 10 of the restore](../backup/README.md#the-steps) says what to do for whom before the door
+opens.
 
 #### Let somebody in again
 
