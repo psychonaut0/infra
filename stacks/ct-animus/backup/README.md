@@ -230,7 +230,8 @@ python3 backup/nightly_restore.py open
 Right: `OPEN, revision …`.
 
 **8. The owner signs in at home and gives the rights back.** The way goes through the
-machine and the Proxmox host. A sign-in on the public page is refused here. **On your
+machine and the Proxmox host. A sign-in on the public page is refused here. Password and code
+app are the ones from the day of the copy, also if you changed them since. **On your
 computer**, in two terminals that stay open:
 
 ```sh
@@ -302,6 +303,14 @@ For two kinds of people it can't say that, and the door may open all the same:
   sign in, so nothing is left to do.
 
 After any other last line the door stays closed.
+
+Then replace old passwords again. **The copy brings back the passwords and code apps of its own
+day.** For everybody whose password or code app was changed after it because somebody else knew
+it, yours too, the old one works again. Do it once more before the door opens: all of
+[Let somebody in again](../ops/README.md#let-somebody-in-again) if the code app was changed as
+well, or else steps 2 to 4 of
+[The password is known](../ops/README.md#the-password-is-known-or-codes-are-refused). Whoever
+shall stay locked out needs nothing more.
 
 Then:
 

@@ -517,7 +517,8 @@ docker exec -e PGOPTIONS='-c default_transaction_read_only=on' ct-animus-auth-po
 
 **After a restore of the login** from an older copy, everybody who was locked out since then is
 switched on again. Run the command for each of them before the door opens
-([step 10 of the restore](../backup/README.md#the-steps)).
+([step 10 of the restore](../backup/README.md#the-steps)). Old passwords and code apps are back too:
+whoever was let in again with new ones since then needs new ones once more, as below.
 
 #### Let somebody in again
 
