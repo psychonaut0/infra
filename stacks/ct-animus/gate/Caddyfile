@@ -275,7 +275,10 @@
 				@static_files expression `{http.request.method} == 'GET' && {http.request.orig_uri}.matches('^/static/dist/([A-Za-z0-9_@-][A-Za-z0-9._@-]*/)*[A-Za-z0-9_@-][A-Za-z0-9._@-]*[.](css|js|mjs|woff|woff2|ttf|otf|png|jpg|jpeg|gif|svg|webp|avif|ico)([?][A-Za-z0-9=&._-]*)?$')`
 				@signin expression `
 					({http.request.method} == 'GET' && {http.request.orig_uri}.matches('^(/application/o/authorize/|/application/o/alkion-lan/[.]well-known/openid-configuration|/if/flow/animus-lan-normal/|/api/v3/flows/executor/animus-lan-normal/|/flows/-/cancel/)([?][!$-~]*)?$')) ||
-					({http.request.method} == 'POST' && {http.request.orig_uri}.matches('^(/application/o/token/|/api/v3/flows/executor/animus-lan-normal/)([?][!$-~]*)?$'))`
+					({http.request.method} == 'POST' && {http.request.orig_uri}.matches('^/api/v3/flows/executor/animus-lan-normal/([?][!$-~]*)?$'))`
+				# Where a code becomes a token of the login. A setting of its own: any
+				# word but "open" closes it here. The server asks on the inside way.
+				@login_token expression `'{$LOGIN_TOKEN_ADDRESS}' == 'open' && {http.request.method} == 'POST' && {http.request.orig_uri}.matches('^/application/o/token/([?][!$-~]*)?$')`
 
 				import drop-visitor-headers
 				request_body {
@@ -294,6 +297,12 @@
 					}
 				}
 				handle @signin {
+					import no-copy-no-rewrite
+					reverse_proxy http://auth-inside:9000 {
+						import to-service auth.{$PUBLIC_DOMAIN}
+					}
+				}
+				handle @login_token {
 					import no-copy-no-rewrite
 					reverse_proxy http://auth-inside:9000 {
 						import to-service auth.{$PUBLIC_DOMAIN}

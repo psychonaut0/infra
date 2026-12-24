@@ -66,8 +66,10 @@ def settings(stack=STACK, *, owners=True):
     path = stack / 'secrets' / 'gate.env'
     private_file(path, 0 if owners else None)
     values = pairs(path)
-    need(set(values) == {'PUBLIC_DOMAIN', 'DOOR_SUBNET', 'OUT_SUBNET', 'PUBLIC_DNS_IPV4'},
+    values.setdefault('LOGIN_TOKEN_ADDRESS', 'open')  # The only one that may be missing.
+    need(set(values) == {'PUBLIC_DOMAIN', 'DOOR_SUBNET', 'OUT_SUBNET', 'PUBLIC_DNS_IPV4', 'LOGIN_TOKEN_ADDRESS'},
          'gate.env must have exactly the settings of gate.env.example')
+    need(values['LOGIN_TOKEN_ADDRESS'] in ('open', 'closed'), 'LOGIN_TOKEN_ADDRESS must be open or closed')
     domain = values['PUBLIC_DOMAIN']
     need(len(domain) <= 200 and re.fullmatch(r'([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}', domain)
          and not domain.startswith(('hub.', 'auth.')) and not domain.endswith(('.lan', '.local', '.internal')),
@@ -423,6 +425,10 @@ def close_door():
     return 1 if reasons else 0
 
 
+def check():
+    print(f"The settings are complete. The login's token address: {settings()['LOGIN_TOKEN_ADDRESS']}.")
+
+
 def show_status():
     code, line = status()
     print(line)
@@ -433,7 +439,7 @@ ACTIONS = {
     'open': (open_door, 'open the door, also after restarts'),
     'close': (close_door, 'close it, also after restarts'),
     'status': (show_status, 'one line: open or closed'),
-    'check': (lambda: print('The settings are complete.' if settings() else ''), 'look at the settings, change nothing'),
+    'check': (check, 'look at the settings, change nothing'),
     'run': (run, 'for the unit'),
     'stop': (stop, 'for the unit'),
 }

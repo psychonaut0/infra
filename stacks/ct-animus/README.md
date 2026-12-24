@@ -597,7 +597,7 @@ All in `secrets/`, which the nightly copy takes completely.
 
 | File | What | Owner, mode |
 | --- | --- | --- |
-| `gate.env` | domain, two private ranges outside the home network's, public name server (`gate/gate.env.example`) | `root`, 0600 |
+| `gate.env` | domain, two private ranges outside the home network's, public name server, and whether [the login's token address](#the-logins-token-address) is open (`gate/gate.env.example`) | `root`, 0600 |
 | `tunnel-credentials.json` | the tunnel's credentials file from Cloudflare | `65532:65532`, 0600 |
 | `oidc-trust.json`, `strong-auth-policy.json` | the server's provider and policy | `65532:65532`, 0600 |
 | `oidc-trust.commands.json`, `strong-auth-policy.commands.json` | the operator commands' provider and policy, always the old address | `65532:65532`, 0600 |
@@ -643,6 +643,26 @@ systemctl daemon-reload
 docker network rm ct-animus-gate_door ct-animus-gate_out
 nft delete table inet animus_tunnel
 ```
+
+### The login's token address
+
+`POST /application/o/token/` on `auth.` is where a code becomes a token of the login. Only an
+app that gets its token from the login itself needs it from outside. Everybody else asks on
+an inside way, which stays open: the server through `auth-inside`, `ops/owner-token.py` at
+this machine's own address.
+
+`LOGIN_TOKEN_ADDRESS=closed` in `secrets/gate.env` closes it to the internet, with the gate's
+403; `open`, or no such line, opens it. It counts from the next `open`, which cuts the
+connections for some seconds:
+
+```sh
+/usr/local/lib/animus-door/door.py check   # "... The login's token address: closed."
+/usr/local/lib/animus-door/door.py open
+```
+
+An app of the older kind can't sign in while it is closed, nor renew its token. So going back
+to one: open the address first. An installed `door.py` from before 2026-12-24 doesn't know the
+line and refuses the file: take the line out before going back to such a version.
 
 ### The server's address
 

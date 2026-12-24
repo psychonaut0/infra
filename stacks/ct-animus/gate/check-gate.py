@@ -240,6 +240,16 @@ class Stage:
             time.sleep(0.5)
         raise RuntimeError('the gate did not come up: ' + run('docker', 'logs', self.gate, check=False).stderr[-500:])
 
+    def token_address(self, word):
+        """The gate anew with this word for the login's token address, or without the setting."""
+        self.compose('up', '-d', 'gate', environment=self.environment | ({} if word is None else {'LOGIN_TOKEN_ADDRESS': word}))
+        for _ in range(60):
+            if self.ask([(HUB, 'GET', '/healthz', [('Connection', 'close')])])[0].startswith(b'HTTP/1.1 200'):
+                self.seen()
+                return
+            time.sleep(0.5)
+        raise RuntimeError(f'the gate did not come up with {word!r}')
+
     def down(self):
         run('docker', 'rm', '-f', self.client, self.neighbour, *self.stand_ins.values(), check=False)
         self.compose('down', '--timeout', '3', check=False)
@@ -308,8 +318,8 @@ def exact_forwarding(check, entry, host, text, client=VISITOR):
     check.that(not extra, f'{text}: also arrives: {sorted(extra)}')
 
 
-def check_open(stage, check):
-    cases = [(host, method, address + query) for host, methods, address, _ in OPEN for method in methods
+def check_open(stage, check, but=None):
+    cases = [(host, method, address + query) for host, methods, address, _ in OPEN if (host, address) != but for method in methods
              for query in ('', '?a=1&b=%2Fx%3Dy~z', )]
     expected_cache = {(host, address): cache for host, _, address, cache in OPEN}
     marked = [(h, m, a, [('X-Test', str(i)), ('User-Agent', 'check'), ('Connection', 'close')]) for i, (h, m, a) in enumerate(cases)]
@@ -340,7 +350,7 @@ def check_open(stage, check):
     status, got, _ = answer(stage.ask([(HUB, 'GET', '/', [('Connection', 'close')])])[0])
     check.that(status == 302 and got['location'] == ['/account'] and got['cache-control'] == [PAGE], f'/ answers {status} {got}')
     stage.seen()
-    return check.done(f'{len(OPEN)} open addresses, {len(marked)} requests arrive unchanged')
+    return check.done(f'{len(OPEN) - bool(but)} open addresses, {len(marked)} requests arrive unchanged')
 
 
 def closed(check, stage, requests, title, statuses=(403, 404)):
@@ -520,6 +530,25 @@ def check_sizes(stage, check):
     return failed | check.done('a too big header, and an answer that takes 25 seconds')
 
 
+def check_token_address(stage, check):
+    end, token = [('Connection', 'close')], '/application/o/token/'
+    form = b'grant_type=authorization_code&code=x'
+    asked = [(AUTH, 'POST', token + query, end, form) for query in ('', '?a=1')]
+    try:
+        stage.token_address('closed')
+        failed = check_open(stage, check, but=(AUTH, token))
+        failed |= closed(check, stage, asked + [(AUTH, method, token, end) for method in METHODS if method != 'POST'], 'closed by its setting: the login\'s token address', (403,))
+        failed |= closed(check, stage, [(AUTH, method, address.replace('\\\\', '\\'), end) for address in CLOSED_AUTH for method in ('GET', 'POST')], 'and everything beside it')
+        for word in ('', 'Open', 'open ', 'yes', 'true'):
+            stage.token_address(word)
+            failed |= closed(check, stage, asked, f'the word {word!r} closes it too', (403,))
+    finally:
+        for word in ('open', None):
+            stage.token_address(word)
+            check.that([answer(raw)[0] for raw in stage.ask(asked)] == [200, 200] and len(stage.seen()['auth']) == 2, f'not open again with {word!r}')
+    return failed | check.done('and it opens again, with the word and without the setting')
+
+
 def check_logs(stage, check):
     # Also in the headers, the body and the answer; and once the services are gone.
     marks = [('Cookie', SECRET), ('Authorization', f'Bearer {SECRET}'), ('X-Own', SECRET), ('Referer', f'https://x/?code={SECRET}'), ('User-Agent', SECRET)]
@@ -646,7 +675,7 @@ def main():
         stage, check, failed = Stage(options.prefix, options.range, Path(folder)), Check(), False
         try:
             stage.up()
-            for step in (check_open, check_closed, check_sender, check_forged, check_tricks, check_sizes, check_reach, check_containers, check_logs):
+            for step in (check_open, check_closed, check_sender, check_forged, check_tricks, check_sizes, check_reach, check_containers, check_token_address, check_logs):
                 if not options.only or options.only in step.__name__:
                     failed |= step(stage, check)
         finally:

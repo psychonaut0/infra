@@ -20,6 +20,8 @@ services:
     environment:
       PUBLIC_DOMAIN: ${PUBLIC_DOMAIN:?the public domain is a private setting}
       DOOR_SUBNET: ${DOOR_SUBNET:?private range of the door network required}
+      # Not set: open. Anything else than "open", also nothing: closed.
+      LOGIN_TOKEN_ADDRESS: ${LOGIN_TOKEN_ADDRESS-open}
       GOMEMLIMIT: 100MiB
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
