@@ -621,6 +621,13 @@ systemctl daemon-reload
 /usr/local/lib/animus-door/door.py check
 ```
 
+`check` alone leaves an open door on its earlier files. They count from the next
+`door.py open`, which cuts the way in for a few seconds:
+
+```sh
+/usr/local/lib/animus-door/door.py open
+```
+
 These five files are the whole door. The installed `bundle.py` and `lifecycle.py`, the
 guard and the drift check don't change for it.
 
