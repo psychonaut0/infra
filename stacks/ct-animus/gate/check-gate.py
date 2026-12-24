@@ -134,6 +134,8 @@ CLOSED_AUTH = '''
 /application/o/other/.well-known/openid-configuration /application/o/alkion-lan/.well-known/openid-configuration/
 /application/o/alkion-lan/xwell-known/openid-configuration /application/o/authorize /application/o/authorize//
 /application/o/authorize/..;/userinfo/ /application/o/Authorize/ /application/o/%61uthorize/ /application/o/token
+/application/o/token/x /application/o/token// /application/o/Token/ /application/o/tok%65n/ /application/o/token/%2e%2e/userinfo/
+/application/o//token/ /application/o/./token/ /application/o/token;/ /application/o/token%2f /application/o/tokens/ /application/o/x/token/
 /application/o/alkion-lan/register/ /application/saml/x/ /source/oauth/x/ /ws/client/ /ws/ /-/health/live/ /-/metrics/
 /metrics /outpost.goauthentik.io/ /outpost.goauthentik.io/ping /setup /setup/ /media/x.png /files/media/x.png
 /static/ /static/dist/ /static/dist/.env /static/dist/../authentik/x.js /static/dist/x/..%2f..%2fy.js /static/dist//x.js
