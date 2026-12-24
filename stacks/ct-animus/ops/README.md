@@ -501,7 +501,7 @@ then you haven't seen the last line. Running it again is always safe.
 | It says | What to do |
 | --- | --- |
 | `NOT FINISHED. The person can sign in again …` | The login didn't do its half; the server's is done. `docker ps`: does `ct-animus-auth-worker-1` run? Start the login as under [the alarms](#the-alarms), then run it again. If that takes long, [close the door](#close-the-door). |
-| `NOT FINISHED. No new sign-in, but …` | The server didn't do its half; the line above says why. Run it again when that is put right. Until then the phone goes on, so if it can't wait, close the door. If the server doesn't know the person, they never had an account there, and nothing is left to end. If the reason begins with `usage:`, the server is too old for this command: end everybody's access with `revoke-access` as in [step 4 above](#the-password-is-known-or-codes-are-refused). |
+| `NOT FINISHED. No new sign-in, but …` | The server didn't do its half; the line above says why. Run it again when that is put right. Until then the phone goes on, so if it can't wait, close the door. With `no such account` they never had one at the server, and nothing is left to end. If the reason begins with `usage:`, the server is too old for this command: end everybody's access with `revoke-access` as in [step 4 above](#the-password-is-known-or-codes-are-refused). |
 | `NOT FINISHED. Neither half worked …` | Nothing is locked. Close the door first. |
 | `NOT FINISHED. The server ended the access of this ID, but …` | An ID that only the server knows, its own for the account, or the person was deleted in the login. Deleted: nothing is left to do. Otherwise run it with the name they sign in with. |
 | `NOT FINISHED. The login knows nobody with this ID, and …` | A wrong ID, or the server failed as well; the lines above say why. |
@@ -519,29 +519,55 @@ docker exec -e PGOPTIONS='-c default_transaction_read_only=on' ct-animus-auth-po
 switched on again. Run the command for each of them before the door opens
 ([step 10 of the restore](../backup/README.md#the-steps)).
 
-**To let somebody in again** after somebody else had their account, in this order, while they
-are still switched off:
+#### Let somebody in again
 
-1. A new password: [step 2 above](#the-password-is-known-or-codes-are-refused).
-2. Take the old code app and recovery codes away, and the login's own API tokens. Switching off
-   removes neither, and both would work again. The last line must say `removed`; run again, it
-   says 0.
+After somebody else had their account. All of it on the machine (`ssh ct-animus` first), in this
+order. The person stays locked out until the last step, so you can stop anywhere and go on
+later, or begin again. `PERSON` is the name they sign in with, in quotes if it has a space.
+
+1. **Make sure that they are locked out**, at the server too. It must say `LOCKED OUT`, or
+   `no such account` for the server's half:
 
    ```sh
-   docker exec -e WHO=PERSON ct-animus-auth-worker-1 ak shell -c "import os; from authentik.core.models import Token; from authentik.stages.authenticator import devices_for_user; who = User.objects.filter(username=os.environ[\"WHO\"], is_active=False).first(); old = [*devices_for_user(who, confirmed=None), *Token.objects.including_expired().filter(user=who)] if who else []; [o.delete() for o in old]; print(\"removed, code devices and tokens:\", len(old)) if who else print(\"nobody with this name is switched off, nothing changed\")" 2>&1 | grep -v '^{'
+   /opt/stacks/ct-animus/ops/lock-person PERSON
    ```
 
-3. Only then, on Authentik's admin pages, Directory > Users, the person, Activate.
-4. The person sets up their code app anew, through the
-   [controlled enrollment](../README.md#lan-provider-and-api-startup): it takes only people who are
-   switched on, have no code app and are in the group `animus-lan-bootstrap`. Take them out of
-   the group afterwards. Without a code app nobody can sign in, so they stay out until then.
+2. **A new password.** It asks twice and shows nothing; let the person type it if they are with
+   you, because the sign-in page has no way to change it later. At the end it must say `Password
+   changed successfully`.
 
-If their account was never in other hands, number 3 alone is enough: password and code app are
-the old ones.
+   ```sh
+   docker exec -it ct-animus-auth-worker-1 ak changepassword PERSON
+   ```
 
-What the command ended stays ended: sessions, the app's tokens, phones, the server's API tokens
-and connected apps. They sign in anew, on each phone too.
+3. **A new code app.** This removes every old code app, all recovery codes and the login's own
+   API tokens, which switching off leaves in place, and makes one new code app. The last two
+   lines are `removed …` and the new one's setup address, `otpauth://…`, shown this one time.
+
+   ```sh
+   docker exec -e WHO=PERSON ct-animus-auth-worker-1 ak shell -c "import os; from authentik.core.models import Token; from authentik.stages.authenticator import devices_for_user; from authentik.stages.authenticator_totp.models import TOTPDevice; who = User.objects.filter(username=os.environ[\"WHO\"], is_active=False).first(); old = [*devices_for_user(who, confirmed=None), *Token.objects.including_expired().filter(user=who)] if who else []; [o.delete() for o in old]; print(\"removed, code devices and tokens:\", len(old)) if who else print(\"nobody with this name is switched off, nothing changed\"); print(TOTPDevice.objects.create(user=who, name=\"Authenticator\", confirmed=True).config_url.replace(\"__to_replace__\", \"Animus\")) if who else None" 2>&1 | grep -v '^{'
+   ```
+
+   **The setup address is a secret: whoever has it can make the codes.** Show it to nobody but the
+   person, and never put it into a file, a message or a log. In their code app they choose to
+   enter a key by hand: the letters between `secret=` and `&`, time-based, six digits. The app
+   then shows codes. Clear the terminal at once, with what can be scrolled back, or close its
+   window. Address lost, or seen by somebody else: run this step again; the one before is void.
+
+4. **Switch them on.** The last line must be `switched on`; it refuses somebody without a code app.
+
+   ```sh
+   docker exec -e WHO=PERSON ct-animus-auth-worker-1 ak shell -c "import os; from authentik.stages.authenticator_totp.models import TOTPDevice; who = User.objects.filter(username=os.environ[\"WHO\"], is_active=False).first(); ready = who is not None and TOTPDevice.objects.filter(user=who, confirmed=True).exists(); [setattr(who, \"is_active\", True), who.save(update_fields=[\"is_active\"])] if ready else None; print(\"switched on\" if ready else \"nothing changed: nobody with this name is switched off, or they have no code app\")" 2>&1 | grep -v '^{'
+   ```
+
+They then sign in on the usual page, with the new password and a code from the new app, and on
+each phone too. What was ended stays ended: sessions, phones, API tokens and connected apps.
+
+If their account was never in other hands, step 4 alone is enough: password and code app are the
+old ones. Activate on Authentik's admin pages does the same, but doesn't look for a code app.
+
+`ops/check-lock-person.py` goes this whole way with these commands: a throw-away login with our
+setup, behind the real gate.
 
 #### Names without an account
 
