@@ -699,6 +699,10 @@ login's setup is applied once by hand, and the drift check shows the result.
 and client. Otherwise the server doesn't start; `check-config.py` says so before. It also needs
 a server image that knows the setting: an older one ignores it and stays with `oidc`.
 
+So **going back to such an image is going back to `oidc`**, whatever `.env` says, and
+`check-config.py` can't see that. If [the login's token address](#the-logins-token-address) was
+closed, open it first, as under "To switch it back" below; otherwise nobody can sign in.
+
 **To switch it on, the gate comes first.** It must let the server's two new addresses through, or
 no phone can sign in. This must say 1; if not, [install the gate's files](#install-or-change):
 
