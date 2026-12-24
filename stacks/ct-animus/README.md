@@ -723,8 +723,15 @@ the line, and the server might not start.
 Once it is on, every phone asks once for a new sign-in and needs an Alkion that knows this way.
 What it recorded stays on it.
 
-**To switch it back:** the same with `oidc`, or without the line, and sign in again.
-**First** look whether [the login's token address](#the-logins-token-address) was closed since. If
+**To switch it back:** the same with `oidc`, or without the line, and sign in again. Two things
+come first.
+
+Everybody removes their phones on the account page, under "Alkion on your phones". With `oidc`
+these sign-ins open nothing, but they live on for up to 90 days, and would work again if
+`oidc_code` came back in that time. Afterwards is possible too: the page lists and removes them
+with either value. Removing one there doesn't stop a phone that syncs with the login's token.
+
+And look whether [the login's token address](#the-logins-token-address) was closed since. If
 `door.py check` says `closed`, set `LOGIN_TOKEN_ADDRESS=open` and run `door.py open` **before**
 changing this setting; otherwise nobody can sign in the old way.
 
