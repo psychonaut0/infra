@@ -102,6 +102,21 @@ class Settings(Base):
         (self.root / 'secrets/tunnel-credentials.json').unlink()
         self.refused('no credentials')
 
+    def test_the_login_s_token_address(self):
+        text = ''.join(f'{k}={v}\n' for k, v in GOOD.items())
+        self.assertEqual(self.read()['LOGIN_TOKEN_ADDRESS'], 'open', 'without the setting everything stays as it was')
+        for word in ('open', 'closed'):
+            self.write('secrets/gate.env', text + f'LOGIN_TOKEN_ADDRESS={word}\n')
+            self.assertEqual(self.read()['LOGIN_TOKEN_ADDRESS'], word)
+            with mock.patch.object(self.door, 'settings', return_value=self.read()), contextlib.redirect_stdout(io.StringIO()) as said:
+                self.door.check()
+            self.assertEqual(said.getvalue(), f"The settings are complete. The login's token address: {word}.\n")
+        for word in ('', 'Closed', 'close', ' closed', 'closed ', 'no', "open'", "x' == 'x' || 'open"):
+            self.write('secrets/gate.env', text + f'LOGIN_TOKEN_ADDRESS={word}\n')
+            self.refused(f'LOGIN_TOKEN_ADDRESS={word}')
+        self.write('secrets/gate.env', text + 'LOGIN_TOKEN_ADDRESS=closed\n' * 2)
+        self.refused('doubled')
+
     def test_owner_is_checked(self):
         with self.assertRaises(self.door.Refused):
             self.door.settings(self.root)  # The credentials don't belong to the container's user.
@@ -243,6 +258,16 @@ class Life(Base):
             self.door.open_door()
         self.assertFalse(self.enabled, 'broken settings must not switch the unit on')
         self.assertTrue(self.door.is_shut(self.table()))
+
+    def test_the_token_address_reaches_the_gate_and_back(self):
+        def given():
+            gate, = [i for i in self.door.containers().values() if i['Config']['Labels']['com.docker.compose.service'] == 'gate']
+            return [line for line in gate['Config']['Env'] if line.startswith('LOGIN_TOKEN_ADDRESS')]
+        text = (self.root / 'secrets/gate.env').read_text()
+        for more, word in (('', 'open'), ('LOGIN_TOKEN_ADDRESS=closed\n', 'closed'), ('LOGIN_TOKEN_ADDRESS=open\n', 'open')):
+            self.write('secrets/gate.env', text + more)
+            self.door.start(self.door.settings())
+            self.assertEqual(given(), [f'LOGIN_TOKEN_ADDRESS={word}'])
 
     def close(self):
         with contextlib.redirect_stdout(io.StringIO()) as said:

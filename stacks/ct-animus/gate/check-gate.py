@@ -25,6 +25,8 @@ SECRET = 'TOPSECRET'
 METHODS = ('GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'TRACE', 'CONNECT', 'PROPFIND', 'get')
 ASSET = '/account/assets/0123456789abcdef0123456789abcdef/'
 UUID = '01890a5d-ac96-774b-bcce-b302099a8057'
+# The app's own sign-in at the server: one form for a token, one to end it.
+SIGN_IN = ('/alkion-sync/sign-in/token', '/alkion-sync/sign-in/revoke')
 
 # --- The one table of open addresses: name, methods, address, what may be kept.
 PAGE, DATA, FILE = 'no-store, no-transform', 'no-store', 'public, max-age=600'
@@ -38,6 +40,7 @@ OPEN = [
     (HUB, LOOK, '/alkion-sync/v1/listing', DATA),
     (HUB, ('POST',), '/alkion-sync/v1/fetch', DATA),
     (HUB, ('POST',), '/alkion-sync/v1/push', DATA),
+    *[(HUB, ('POST',), address, DATA) for address in SIGN_IN],
     (HUB, ANY_PAGE, '/v1/me', DATA),
     (HUB, ANY_PAGE, '/v1/me/changes', DATA),
     *[(HUB, ANY_PAGE, f'/v1/me/{c}', DATA)
@@ -59,6 +62,7 @@ OPEN = [
     (HUB, READ, '/account/tokens/new', PAGE),
     (HUB, READ, f'/account/tokens/{UUID}', PAGE),
     (HUB, ('POST',), f'/account/tokens/{UUID}/remove', PAGE),
+    (HUB, ('POST',), f'/account/phones/{UUID}/remove', PAGE),
     (HUB, ('POST',), '/account/apps', PAGE),
     # An ID may be spelled "new" here, so this address also takes the POST of the next line.
     (HUB, ('GET', 'HEAD', 'POST'), '/account/apps/new', PAGE),
@@ -68,6 +72,7 @@ OPEN = [
     (HUB, READ, ASSET + 'pages.css', FILE),
     (HUB, READ, ASSET + 'pages.js', FILE),
     (HUB, READ, ASSET + 'SpaceGrotesk-Variable.ttf', FILE),
+    (HUB, READ, ASSET + 'SpaceMono-Regular.ttf', FILE),
     (AUTH, LOOK, '/application/o/authorize/', PAGE),
     (AUTH, ('POST',), '/application/o/token/', PAGE),
     (AUTH, LOOK, '/application/o/alkion-lan/.well-known/openid-configuration', PAGE),
@@ -103,7 +108,22 @@ CLOSED_HUB = '''
 /index.html /? /?x=1 /account?x#y * healthz ?x http://hub.example.org/healthz https://hub.example.org/healthz
 http://auth.example.org/if/flow/animus-lan-normal/ http://api:8095/v1/system/info http://x@hub.example.org/healthz
 /application/o/token/ /if/flow/animus-lan-normal/ /static/dist/styles/authentik.css
+/alkion-sync/sign-in /alkion-sync/sign-in/ /alkion-sync/sign-in/other /alkion-sync/sign-in/v1/push /alkion-sync/token /alkion-sync/revoke
+/alkion-sync/v1/sign-in/token /alkion-sync/v1/token /alkion-sync/v1/../sign-in/token /alkion-sync/v2/sign-in/token /sign-in/token
+//alkion-sync/sign-in/token /alkion-sync//sign-in/token /alkion-sync/./sign-in/token /x/../alkion-sync/sign-in/token /Alkion-Sync/sign-in/token
+/alkion-sync/Sign-In/token /alkion-sync/sign_in/token /alkion-sync/signin/token /alkion-sync/sign%2Din/token /alkion-sync/sign-in%2ftoken
+/alkion-sync/sign-in/token/revoke http://hub.example.org/alkion-sync/sign-in/token https://hub.example.org/alkion-sync/sign-in/revoke
 '''.split()
+CLOSED_HUB += ['/account/phones', '/account/phones/', '/account/phones/x', '/account/phones/new', f'/account/phones/{UUID}', f'/account/phones/{UUID}/', f'/account/phones/{UUID}/change',
+               f'/account/phones/{UUID}/remove/', f'/account/phones/{UUID}/remove/x', f'/account/phones/{UUID}/x/remove', f'/account/phones/{UUID}//remove', f'/account/phones//{UUID}/remove',
+               f'/account//phones/{UUID}/remove', f'//account/phones/{UUID}/remove', '/account/phones//remove', '/account/phones/remove', '/account/phones/../remove', f'/account/phones/{UUID}/Remove',
+               f'/account/phones/{UUID}/removex', f'/account/phones/{UUID}%2fremove', f'/account/phones/{"a" * 65}/remove', f'/account/phone/{UUID}/remove']
+# Endings and spellings beside each address of the app's sign-in.
+CLOSED_HUB += [address + end for address in SIGN_IN for end in ('/', '//', '/.', '/..', '/x', 's', '.json', ';', ';a=1', '&x', '%00', '%0a', '%20', '%2f', '%3F', '%3Fx=1',
+                                                                 '#x', '?x#y', '?"x"', '?\u00e9', '\\\\')]
+CLOSED_HUB += [spelled for address in SIGN_IN for front, word in [address.rsplit('/', 1)] for spelled in (
+    f'{front}//{word}', f'{front}/./{word}', f'{front}/../sign-in/{word}', f'{front}/{word.upper()}', f'{front}/{word.title()}', f'{front}/%{ord(word[0]):02x}{word[1:]}',
+    f'{front}\\\\{word}', f'{front}/x/..%2f{word}', f'{front}/%2e/{word}')]
 CLOSED_AUTH = '''
 / /if/admin/ /if/admin /if/user/ /if/flow/default-authentication-flow/ /if/flow/default-invalidation-flow/
 /if/flow/animus-lan-authorization/ /if/flow/animus-lan-normal /if/flow/animus-lan-normal/x /if/flow/animus-lan-normal//
@@ -120,11 +140,14 @@ CLOSED_AUTH = '''
 /application/o/other/.well-known/openid-configuration /application/o/alkion-lan/.well-known/openid-configuration/
 /application/o/alkion-lan/xwell-known/openid-configuration /application/o/authorize /application/o/authorize//
 /application/o/authorize/..;/userinfo/ /application/o/Authorize/ /application/o/%61uthorize/ /application/o/token
+/application/o/token/x /application/o/token// /application/o/Token/ /application/o/tok%65n/ /application/o/token/%2e%2e/userinfo/
+/application/o//token/ /application/o/./token/ /application/o/token;/ /application/o/token%2f /application/o/tokens/ /application/o/x/token/
 /application/o/alkion-lan/register/ /application/saml/x/ /source/oauth/x/ /ws/client/ /ws/ /-/health/live/ /-/metrics/
 /metrics /outpost.goauthentik.io/ /outpost.goauthentik.io/ping /setup /setup/ /media/x.png /files/media/x.png
 /static/ /static/dist/ /static/dist/.env /static/dist/../authentik/x.js /static/dist/x/..%2f..%2fy.js /static/dist//x.js
 /static/dist/%2e%2e/x.js /static/dist/x.js%00 /static/dist/x.js?a=<b> /static/dist/x.js/ /static/authentik/x.js
 /static/dist/x\\y.js /static/dist/.hidden/x.js /static/dist/x.js;y /STATIC/dist/x.js /healthz /account /v1/me /oauth/token
+/alkion-sync/sign-in/token /alkion-sync/sign-in/revoke
 http://auth.example.org/application/o/authorize/ http://auth-inside:9000/if/admin/ https://x/if/flow/animus-lan-normal/ *
 '''.split()
 
@@ -225,6 +248,16 @@ class Stage:
             time.sleep(0.5)
         raise RuntimeError('the gate did not come up: ' + run('docker', 'logs', self.gate, check=False).stderr[-500:])
 
+    def token_address(self, word):
+        """The gate anew with this word for the login's token address, or without the setting."""
+        self.compose('up', '-d', 'gate', environment=self.environment | ({} if word is None else {'LOGIN_TOKEN_ADDRESS': word}))
+        for _ in range(60):
+            if self.ask([(HUB, 'GET', '/healthz', [('Connection', 'close')])])[0].startswith(b'HTTP/1.1 200'):
+                self.seen()
+                return
+            time.sleep(0.5)
+        raise RuntimeError(f'the gate did not come up with {word!r}')
+
     def down(self):
         run('docker', 'rm', '-f', self.client, self.neighbour, *self.stand_ins.values(), check=False)
         self.compose('down', '--timeout', '3', check=False)
@@ -293,8 +326,8 @@ def exact_forwarding(check, entry, host, text, client=VISITOR):
     check.that(not extra, f'{text}: also arrives: {sorted(extra)}')
 
 
-def check_open(stage, check):
-    cases = [(host, method, address + query) for host, methods, address, _ in OPEN for method in methods
+def check_open(stage, check, but=None):
+    cases = [(host, method, address + query) for host, methods, address, _ in OPEN if (host, address) != but for method in methods
              for query in ('', '?a=1&b=%2Fx%3Dy~z', )]
     expected_cache = {(host, address): cache for host, _, address, cache in OPEN}
     marked = [(h, m, a, [('X-Test', str(i)), ('User-Agent', 'check'), ('Connection', 'close')]) for i, (h, m, a) in enumerate(cases)]
@@ -325,7 +358,7 @@ def check_open(stage, check):
     status, got, _ = answer(stage.ask([(HUB, 'GET', '/', [('Connection', 'close')])])[0])
     check.that(status == 302 and got['location'] == ['/account'] and got['cache-control'] == [PAGE], f'/ answers {status} {got}')
     stage.seen()
-    return check.done(f'{len(OPEN)} open addresses, {len(marked)} requests arrive unchanged')
+    return check.done(f'{len(OPEN) - bool(but)} open addresses, {len(marked)} requests arrive unchanged')
 
 
 def closed(check, stage, requests, title, statuses=(403, 404)):
@@ -358,7 +391,8 @@ def check_closed(stage, check):
              'hub.example.org:8080', 'hub.example.org, x', 'hub.example.com', 'hub', 'gate', 'gate:8080', 'api', 'auth.lan', 'hub.lan',
              'x.hub.example.org', 'hub.example.org@x', '127.0.0.1', '[::1]', 'auth.example.org.', 'AUTH.example.org', 'hub_example.org', 'hub%2eexample.org']
     raw += [request(name, 'GET', a, end) for name in names for a in ('/healthz', '/application/o/authorize/')]
-    raw += [request(HUB, 'GET', '/healthz', end + [('Host', other)]) for other in (HUB, AUTH, 'x')]
+    raw += [request(name, 'POST', a, end, b'grant_type=x') for name in names for a in SIGN_IN]
+    raw += [request(HUB, method, a, end + [('Host', other)]) for other in (HUB, AUTH, 'x') for method, a in (('GET', '/healthz'), ('POST', SIGN_IN[0]), ('POST', SIGN_IN[1]))]
     raw += [b'GET /healthz HTTP/1.0\r\n\r\n', b'GET /healthz\r\n\r\n', b'GET http://hub.example.org/healthz HTTP/1.0\r\n\r\n', b'\x16\x03\x01\x02\x00\x01\x00\x01\xfc\x03\x03',
             b'PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n']
     failed |= closed(check, stage, raw, 'odd request lines, wrong, missing and doubled names')
@@ -366,10 +400,10 @@ def check_closed(stage, check):
 
 
 def check_sender(stage, check):
-    def case(headers, address='/healthz', host=HUB):
-        return request(host, 'GET', address, [('Connection', 'close')], base=headers)
+    def case(headers, address='/healthz', host=HUB, method='GET'):
+        return request(host, method, address, [('Connection', 'close')], base=headers)
     proto, client = ('X-Forwarded-Proto', 'https'), ('Cf-Connecting-IP', VISITOR)
-    cases = [case(h) for h in (
+    cases = [case(h, a, HUB, m) for m, a in (('GET', '/healthz'), ('POST', SIGN_IN[0]), ('POST', SIGN_IN[1])) for h in (
         [], [proto], [client], [('X-Forwarded-Proto', 'http'), client], [('X-Forwarded-Proto', 'HTTPS'), client], [proto, proto, client],
         [proto, ('X-Forwarded-Proto', 'http'), client], [('X-Forwarded-Proto', 'http'), proto, client], [('X-Forwarded-Proto', 'https, https'), client],
         [('X-Forwarded-Proto', 'https,http'), client], [('X-Forwarded-Proto', ''), client], [('X_Forwarded_Proto', 'https'), client],
@@ -399,7 +433,7 @@ def check_sender(stage, check):
 
 def check_forged(stage, check):
     end, cases = [('Connection', 'close')], []
-    for host, method, address in ((HUB, 'GET', '/account'), (HUB, 'POST', '/alkion-sync/v1/push'), (HUB, 'GET', '/v1/me'), (HUB, 'GET', ASSET + 'pages.css'),
+    for host, method, address in ((HUB, 'GET', '/account'), (HUB, 'POST', '/alkion-sync/v1/push'), (HUB, 'POST', SIGN_IN[0]), (HUB, 'POST', SIGN_IN[1]), (HUB, 'GET', '/v1/me'), (HUB, 'GET', ASSET + 'pages.css'),
                                   (AUTH, 'GET', '/if/flow/animus-lan-normal/'), (AUTH, 'POST', '/application/o/token/'), (AUTH, 'GET', '/static/dist/x.js'),
                                   (AUTH, 'POST', '/api/v3/flows/executor/animus-lan-normal/')):
         for name in [*FORBIDDEN, *(REWRITING if host == HUB else [])]:
@@ -430,7 +464,7 @@ def check_tricks(stage, check):
     push, token = '/alkion-sync/v1/push', '/application/o/token/'
     inner = request(HUB, 'GET', '/v1/system/info')
     cases = []
-    for host, address in ((HUB, push), (AUTH, token), (HUB, '/oauth/token')):
+    for host, address in ((HUB, push), (AUTH, token), (HUB, '/oauth/token'), (HUB, SIGN_IN[0]), (HUB, SIGN_IN[1])):
         cases += [
             request(host, 'POST', address, [('Transfer-Encoding', 'chunked')], b'0\r\n\r\n' + inner),
             request(host, 'POST', address, [('Content-Length', '4'), ('Transfer-Encoding', 'chunked')], b'0\r\n\r\n' + inner),
@@ -459,7 +493,7 @@ def check_tricks(stage, check):
         check.that(not entries, f'{len(entries)} reached {name}: {[(e["head"][:300], e["length"]) for e in entries[:3]]}')
     failed = check.done(f'{len(cases)} tricks with length, connection and protocol are refused')
     # Firefox sends "TE: trailers" with every request over HTTP/2 and HTTP/3.
-    for host, method, address in ((HUB, 'GET', '/account'), (HUB, 'POST', push), (AUTH, 'GET', '/if/flow/animus-lan-normal/'), (AUTH, 'POST', token)):
+    for host, method, address in ((HUB, 'GET', '/account'), (HUB, 'POST', push), (HUB, 'POST', SIGN_IN[0]), (AUTH, 'GET', '/if/flow/animus-lan-normal/'), (AUTH, 'POST', token)):
         for value in ('trailers', 'trailers, deflate;q=0.5'):
             raw = stage.ask([(host, method, address, [('TE', value), ('Connection', 'close')], b'abcd' if method == 'POST' else b'')])[0]
             entries = stage.seen()[service_of(host)]
@@ -481,13 +515,14 @@ def check_tricks(stage, check):
 def check_sizes(stage, check):
     end = [('Connection', 'close')]
     small = [(HUB, '/alkion-sync/v1/push', 1 << 20), (HUB, '/alkion-sync/v1/push', (1 << 20) + 1), (HUB, '/oauth/token', 16 << 10), (HUB, '/account/tokens', 16 << 10),
-             (AUTH, '/application/o/token/', 10 ** 6)]
+             (AUTH, '/application/o/token/', 10 ** 6), *[(HUB, address, 8 << 10) for address in SIGN_IN]]
     for host, address, size in small:
         status = answer(stage.ask([(host, 'POST', address, end, b'x' * size)])[0])[0]
         entries = stage.seen()[service_of(host)]
         check.that(status == 200 and [(e['length'], e['complete']) for e in entries] == [(size, True)], f'{address} with {size} bytes: {status}, {entries and entries[0]["length"]}')
     for host, address, size in ((HUB, '/alkion-sync/v1/push', (2 << 20) + 1), (HUB, '/oauth/token', (64 << 10) + 1), (HUB, '/account/tokens', (64 << 10) + 1),
-                                (HUB, '/v1/me', (64 << 10) + 1), (AUTH, '/application/o/token/', 10 ** 6 + 1), (AUTH, '/api/v3/flows/executor/animus-lan-normal/', 3 * 10 ** 6)):
+                                (HUB, '/v1/me', (64 << 10) + 1), (AUTH, '/application/o/token/', 10 ** 6 + 1), *[(HUB, address, (8 << 10) + 1) for address in SIGN_IN],
+                                (AUTH, '/api/v3/flows/executor/animus-lan-normal/', 3 * 10 ** 6)):
         method = 'GET' if address == '/v1/me' else 'POST'
         status, got, _ = answer(stage.ask([(host, method, address, end, b'x' * size)])[0])
         entries = [e for e in stage.seen()[service_of(host)] if e['complete']]
@@ -503,13 +538,38 @@ def check_sizes(stage, check):
     return failed | check.done('a too big header, and an answer that takes 25 seconds')
 
 
+def check_token_address(stage, check):
+    end, token = [('Connection', 'close')], '/application/o/token/'
+    form = b'grant_type=authorization_code&code=x'
+    asked = [(AUTH, 'POST', token + query, end, form) for query in ('', '?a=1')]
+    try:
+        stage.token_address('closed')
+        failed = check_open(stage, check, but=(AUTH, token))
+        failed |= closed(check, stage, asked + [(AUTH, method, token, end) for method in METHODS if method != 'POST'], 'closed by its setting: the login\'s token address', (403,))
+        failed |= closed(check, stage, [(AUTH, method, address.replace('\\\\', '\\'), end) for address in CLOSED_AUTH for method in ('GET', 'POST')], 'and everything beside it')
+        for word in ('', 'Open', 'open ', 'yes', 'true'):
+            stage.token_address(word)
+            failed |= closed(check, stage, asked, f'the word {word!r} closes it too', (403,))
+    finally:
+        for word in ('open', None):
+            stage.token_address(word)
+            check.that([answer(raw)[0] for raw in stage.ask(asked)] == [200, 200] and len(stage.seen()['auth']) == 2, f'not open again with {word!r}')
+    return failed | check.done('and it opens again, with the word and without the setting')
+
+
 def check_logs(stage, check):
     # Also in the headers, the body and the answer; and once the services are gone.
     marks = [('Cookie', SECRET), ('Authorization', f'Bearer {SECRET}'), ('X-Own', SECRET), ('Referer', f'https://x/?code={SECRET}'), ('User-Agent', SECRET)]
     def requests():
         cases = [(HUB, 'GET', f'/account/callback?code={SECRET}', marks), (HUB, 'GET', f'/oauth/authorize?state={SECRET}', marks),
                  (HUB, 'POST', f'/oauth/token?x={SECRET}', marks, f'code={SECRET}'.encode()), (AUTH, 'GET', f'/application/o/authorize/?state={SECRET}', marks),
-                 (AUTH, 'POST', f'/api/v3/flows/executor/animus-lan-normal/?query=next%3D{SECRET}', marks, SECRET.encode()), (HUB, 'GET', f'/v1/system/info?{SECRET}', marks),
+                 (AUTH, 'POST', f'/api/v3/flows/executor/animus-lan-normal/?query=next%3D{SECRET}', marks, SECRET.encode()),
+                 # The app's sign-in: codes and tokens in the form, and where they don't belong.
+                 (HUB, 'POST', f'{SIGN_IN[0]}?code={SECRET}', marks, f'grant_type=authorization_code&code={SECRET}&code_verifier={SECRET}'.encode()),
+                 (HUB, 'POST', f'{SIGN_IN[1]}?token={SECRET}', marks, f'token={SECRET}'.encode()),
+                 (HUB, 'POST', f'{SIGN_IN[0]}?{SECRET}', marks, SECRET.encode() * 1000), (HUB, 'GET', f'{SIGN_IN[0]}?code={SECRET}', marks),
+                 (HUB, 'POST', f'{SIGN_IN[0]}/?code={SECRET}', marks, SECRET.encode()), (HUB, 'POST', f'{SIGN_IN[1]}%3Ftoken={SECRET}', marks, SECRET.encode()),
+                 (HUB, 'GET', f'/v1/system/info?{SECRET}', marks),
                  (HUB, 'GET', f'/account/callback%3Fcode={SECRET}', marks), (AUTH, 'GET', f'/if/admin/?{SECRET}', marks), (HUB, 'GET', f'http://hub.example.org/account/callback?code={SECRET}', marks),
                  (HUB, 'GET', f'/healthz?{SECRET}', [('Upgrade', SECRET)]), (HUB, 'POST', f'/oauth/token?{SECRET}', [], b'x' * 70_000)]
         return [(*c[:3], [*c[3], ('Connection', 'close')], *c[4:]) for c in cases] + [request(HUB, 'GET', f'/healthz?{SECRET}\x01'), request(HUB, 'GET', f'/account?{SECRET}=%zz', marks + [('Connection', 'close')])]
@@ -517,9 +577,9 @@ def check_logs(stage, check):
     run('docker', 'stop', '--time', '1', *stage.stand_ins.values())
     down = stage.ask(requests())
     second = [answer(raw)[0] for raw in down]
-    check.that(first[:5] == [200] * 5, f'answered: {first}')
-    check.that(second[:5] == [502] * 5, f'with the services down: {second}')
-    for raw in down[:5]:
+    check.that(first[:7] == [200] * 7, f'answered: {first}')
+    check.that(second[:7] == [502] * 7, f'with the services down: {second}')
+    for raw in down[:7]:
         _, got, _ = answer(raw)
         check.that(got.get('cache-control') == [PAGE] and got.get('strict-transport-security') == ['max-age=31536000'] and got.get('x-animus-gate') == ['error'], f'error answer: {got}')
     result = run('docker', 'logs', stage.gate)
@@ -529,6 +589,8 @@ def check_logs(stage, check):
     check.that(not re.search(r'[?]', ''.join(str(l.get('path', '')) for l in lines)), 'a path has a "?"')
     check.that(any(l.get('path') == '/account/callback' and l.get('status') == 200 for l in lines), 'path and result are missing')
     check.that(any(l.get('path') == '/account/callback' and l.get('status') == 502 for l in lines), 'path and result of a failed request are missing')
+    for address in SIGN_IN:
+        check.that({200, 502} <= {l.get('status') for l in lines if l.get('path') == address}, f'path and result of {address} are missing')
     check.that(any(l['level'] == 'error' for l in lines), 'no error line at all: this test proves nothing')
     kinds = sorted({key for line in lines for key in line})
     failed = check.done(f'{len(lines)} log lines hold no "?", header, cookie or body; their fields: {" ".join(kinds)}')
@@ -616,12 +678,20 @@ def main():
     parser.add_argument('--prefix', default='animus-gate-check')
     parser.add_argument('--range', default='10.233.0.0/16', help='a free private range for the test networks')
     parser.add_argument('--only', help='run only checks whose name contains this')
+    parser.add_argument('--closed-file', type=Path, help='more addresses of the server that must be closed, one per line; {UUID} stands for an ID')
     options = parser.parse_args()
+    if options.closed_file:
+        more = [line.strip().replace('{UUID}', UUID) for line in options.closed_file.read_text().splitlines() if line.strip() and not line.startswith('#')]
+        if not more or not all(re.fullmatch(r'/\S*', line) for line in more):
+            parser.error('--closed-file needs one address per line, beginning with / and without spaces')
+        CLOSED_HUB.extend(more)
+        print(f'{len(more)} more closed addresses from {options.closed_file.name}')
     with tempfile.TemporaryDirectory(prefix='animus-gate-') as folder:
         stage, check, failed = Stage(options.prefix, options.range, Path(folder)), Check(), False
         try:
             stage.up()
-            for step in (check_open, check_closed, check_sender, check_forged, check_tricks, check_sizes, check_reach, check_containers, check_logs):
+            for step in (check_open, check_closed, check_sender, check_forged, check_tricks, check_sizes, check_reach, check_containers, check_logs,
+                         check_token_address):  # Last: it makes the gate anew, and the log check needs everything before.
                 if not options.only or options.only in step.__name__:
                     failed |= step(stage, check)
         finally:

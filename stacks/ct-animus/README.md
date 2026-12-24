@@ -55,7 +55,8 @@ accepted for rollback. Under `alkion-sync-v1` the API refuses to start without
 the last two to the `alkion-lan` provider, at the old address unless
 `ALKION_SYNC_OIDC_ISSUER` names the public one; `check-config.py` checks the server ID
 and name rules and that issuer and client ID equal the registry provider.
-`native-workout-v1` ignores all four, so they stay set after a
+`HUB_ALKION_SYNC_SIGN_IN` is [a choice](#the-apps-sign-in) with a default.
+`native-workout-v1` ignores all five, so they stay set after a
 [rollback](ops/README.md#profile-change-and-rollback).
 
 ## Host reservation, offline creation and containment
@@ -597,7 +598,7 @@ All in `secrets/`, which the nightly copy takes completely.
 
 | File | What | Owner, mode |
 | --- | --- | --- |
-| `gate.env` | domain, two private ranges outside the home network's, public name server (`gate/gate.env.example`) | `root`, 0600 |
+| `gate.env` | domain, two private ranges outside the home network's, public name server, and whether [the login's token address](#the-logins-token-address) is open (`gate/gate.env.example`) | `root`, 0600 |
 | `tunnel-credentials.json` | the tunnel's credentials file from Cloudflare | `65532:65532`, 0600 |
 | `oidc-trust.json`, `strong-auth-policy.json` | the server's provider and policy | `65532:65532`, 0600 |
 | `oidc-trust.commands.json`, `strong-auth-policy.commands.json` | the operator commands' provider and policy, always the old address | `65532:65532`, 0600 |
@@ -618,6 +619,13 @@ install -m 0644 gate/docker-compose.yml gate/Caddyfile gate/tunnel.yml /usr/loca
 install -m 0644 gate/animus-door.service /etc/systemd/system/
 systemctl daemon-reload
 /usr/local/lib/animus-door/door.py check
+```
+
+`check` alone leaves an open door on its earlier files. They count from the next
+`door.py open`, which cuts the way in for a few seconds:
+
+```sh
+/usr/local/lib/animus-door/door.py open
 ```
 
 These five files are the whole door. The installed `bundle.py` and `lifecycle.py`, the
@@ -644,6 +652,27 @@ docker network rm ct-animus-gate_door ct-animus-gate_out
 nft delete table inet animus_tunnel
 ```
 
+### The login's token address
+
+`POST /application/o/token/` on `auth.` is where a code becomes a token of the login. Only an
+app that gets its token from the login itself needs it from outside. Everybody else asks on
+an inside way, which stays open: the server through `auth-inside`, `ops/owner-token.py` at
+this machine's own address.
+
+`LOGIN_TOKEN_ADDRESS=closed` in `secrets/gate.env` closes it to the internet, with the gate's
+403; `open`, or no such line, opens it. It counts from the next `open`, which cuts the
+connections for some seconds:
+
+```sh
+/usr/local/lib/animus-door/door.py check   # "... The login's token address: closed."
+/usr/local/lib/animus-door/door.py open
+```
+
+Close it only when [the app's sign-in](#the-apps-sign-in) is `oidc_code` and works. With `oidc`
+nobody can sign in in the app while it is closed, nor renew a token. So going back to `oidc`:
+open the address first. An installed `door.py` from before 2026-12-24 doesn't know the
+line and refuses the file: take the line out before going back to such a version.
+
 ### The server's address
 
 `.env` and the files in `secrets/` say where the server lives. `check-config.py` accepts
@@ -662,6 +691,58 @@ mixture:
 recorded under that name. An extra setting of a provider is left out, never empty: the
 server refuses to start with an empty one. After a change of `ACCOUNT_RETURN_ADDRESS` the
 login's setup is applied once by hand, and the drift check shows the result.
+
+### The app's sign-in
+
+`ALKION_SYNC_SIGN_IN` in `.env` says where the app gets its token. The server gets it as
+`HUB_ALKION_SYNC_SIGN_IN`.
+
+| Value | What happens |
+| --- | --- |
+| no such line, or `oidc` | The app gets its token from the login and renews it there. As before |
+| `oidc_code` | The app signs in at the login, but gets its token from the server and renews it there. The server's sync no longer takes a token of the login |
+
+`oidc_code` needs the public address, and a real strong policy that names the sync's own login
+and client. Otherwise the server doesn't start; `check-config.py` says so before. It also needs
+a server image that knows the setting: an older one ignores it and stays with `oidc`.
+
+So **going back to such an image is going back to `oidc`**, whatever `.env` says, and
+`check-config.py` can't see that. If [the login's token address](#the-logins-token-address) was
+closed, open it first, as under "To switch it back" below; otherwise nobody can sign in.
+
+**To switch it on, the gate comes first.** It must let the server's two new addresses through, or
+no phone can sign in. This must say 1; if not, [install the gate's files](#install-or-change):
+
+```sh
+grep -c 'alkion-sync/sign-in' /usr/local/lib/animus-door/Caddyfile
+```
+
+The files alone change nothing: `door.py open` must have run since they were installed.
+
+Then write `ALKION_SYNC_SIGN_IN=oidc_code` into `.env`, and
+
+```sh
+python3 check-config.py --inspect-image   # one line that ends with "the app's sign-in: oidc_code"
+systemctl stop animus-stack.service
+systemctl start animus-stack.service
+```
+
+If the check refuses, don't stop anything, and **take the line out of `.env` again at once**.
+The running server hasn't changed, but the next restart, also one after a power cut, would read
+the line, and the server might not start.
+
+Once it is on, every phone asks once for a new sign-in and needs an Alkion that knows this way.
+What it recorded stays on it.
+
+**To switch it back:** first look whether [the login's token address](#the-logins-token-address)
+was closed since. If `door.py check` says `closed`, set `LOGIN_TOKEN_ADDRESS=open` and run
+`door.py open` **before** changing this setting; otherwise nobody can sign in the old way. Then the
+same steps as above with `oidc`, or without the line, and sign in again.
+
+Before or after that, everybody removes their phones on the account page, under "Alkion on your
+phones"; the page lists them with either value. With `oidc` these sign-ins open nothing, but they
+live on for up to 90 days, and would work again if `oidc_code` came back in that time. Removing one
+there doesn't stop a phone that syncs with the login's token.
 
 ### Checks
 
@@ -695,7 +776,9 @@ source changes. Selecting the profile is a separate, owner-approved operator ste
   evaluate application policies, so unredeemed codes and issued refresh tokens
   survive it (Alkion requests `offline_access`; refresh tokens keep the default
   30 days). The kill path is the operator deleting the user's authorization
-  codes, access and refresh tokens and sessions, and deactivating the user.
+  codes, access and refresh tokens and sessions, and deactivating the user:
+  [`ops/lock-person`](ops/README.md#lock-a-person-out), which also ends what the server gave
+  them.
 - **What it opens.** Only the `alkion-lan` public client: authorization code with
   a 43-character S256 challenge and strict redirects only: the Android Dev callback,
   `http://127.0.0.1:43819/callback` and, with `ACCOUNT_RETURN_ADDRESS`, the server's own

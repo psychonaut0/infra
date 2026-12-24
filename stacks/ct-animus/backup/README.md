@@ -32,7 +32,7 @@ which come from their archives and this repository, and the login's files in `/d
 
 You need the four files, from `/var/backup-export/ct-animus/` on proxmoxmain or from the
 [nightly snapshot](../../../docs/recovery.md) (`host-cfg-main/ct-animus/`), the owner's
-password and code app, and about an hour. All commands run **as root on ct-animus, in
+password and code app of the day of the copy, and about an hour. All commands run **as root on ct-animus, in
 `/opt/stacks/ct-animus`**, unless it says "on your computer". Steps 5, 7 and 8 can each be
 run again. A command that was refused says why.
 
@@ -230,8 +230,11 @@ python3 backup/nightly_restore.py open
 Right: `OPEN, revision …`.
 
 **8. The owner signs in at home and gives the rights back.** The way goes through the
-machine and the Proxmox host. A sign-in on the public page is refused here. **On your
-computer**, in two terminals that stay open:
+machine and the Proxmox host. A sign-in on the public page is refused here. Password and code
+app are the ones from the day of the copy, also if you changed them since. If you no longer have
+those, or the page refuses you, first do
+[Let somebody in again](../ops/README.md#let-somebody-in-again) for yourself; its commands need no
+sign-in. **On your computer**, in two terminals that stay open:
 
 ```sh
 ssh -N -L 43819:127.0.0.1:43819 root@192.168.3.20   # ct-animus
@@ -285,7 +288,38 @@ journalctl -u alkion-lan-drift.service -n 3 --no-pager
 Right: the first rows count in the hundreds or thousands, and the check says
 `PASS: alkion-lan matches alkion-lan.yaml`.
 
-**10. The door last, and the two timers:**
+**10. The door last, and the two timers.** **The copy brings back the login of its own day:
+who was switched on, and which password and code app they had.** Go through everybody for whom
+that changed since, yourself too. First, whoever is [locked out](../ops/README.md#lock-a-person-out)
+today, or was deleted in the login since. Do this for each of them, until it says `LOCKED OUT`:
+
+```sh
+ops/lock-person PERSON
+```
+
+For two kinds of people it can't say that, and the door may open all the same:
+
+- **No account at the server in this copy.** The first half says `done`, the second
+  `no such account` every time, and the last line is `NOT FINISHED. No new sign-in …`. That is
+  enough here: step 5 has ended everything the server had given, so only the login counted.
+- **Not in this copy at all:** `NOBODY HAS THIS NAME`, with the name spelled right. They can't
+  sign in, so nothing is left to do.
+
+After any other last line the door stays closed.
+
+Then everybody who may sign in today, but had something changed since the copy, also before the
+door opens:
+
+- **A new code app**, for whatever reason, with or without a new password: the old one is back.
+  Do all of [Let somebody in again](../ops/README.md#let-somebody-in-again) once more.
+- **Only a new password**, because somebody else knew it: steps 2 to 4 of
+  [The password is known](../ops/README.md#the-password-is-known-or-codes-are-refused) once more.
+- **Locked out and let in again with the old ones**, for example after a lost phone: `lock-person`
+  again, which ends what the copy brought back of that phone, then step 4 of Let somebody in again.
+
+If you did that for yourself in step 8 already, it is done.
+
+Then:
 
 ```sh
 /usr/local/lib/animus-door/door.py open   # "OPEN, connected to Cloudflare. It opens again after a restart."

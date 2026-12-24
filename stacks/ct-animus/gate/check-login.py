@@ -125,6 +125,21 @@ def main():
             check.that(status == 400 and got.get('cache-control') == [gate.PAGE], f'token: {status} {got.get("cache-control")}')
             failed |= check.done('a visitor through the gate: public address, https, and the client address of Cloudflare')
 
+            # The token address closed to the outside. The server still changes its codes, inside.
+            stage.token_address('closed')
+            form = b'grant_type=authorization_code&client_id=alkion-lan&code=x'
+            kind = [('Content-Type', 'application/x-www-form-urlencoded')]
+            status, got, _ = visit('/application/o/token/', 'POST', kind, form)
+            check.that(status == 403 and got.get('x-animus-gate') == ['closed'], f'token, closed: {status} {got}')
+            raw = gate.request(HOST, 'POST', '/application/o/token/', end + kind, form, base=[('X-Forwarded-Proto', 'https')])
+            status, got, body = gate.answer(stage.ask([raw], sender=api, host='auth-inside', port=9000, limit=30)[0])
+            check.that(status == 400 and b'invalid_grant' in body and 'x-animus-gate' not in got, f'token, inside: {status} {body[:200]}')
+            check.that(visit(DISCOVERY)[0] == 200, 'the login\'s description is closed too')
+            stage.token_address('open')
+            status, _, _ = visit('/application/o/token/', 'POST', kind, form)
+            check.that(status == 400, f'token, open again: {status}')
+            failed |= check.done('the token address closed outside, open inside, and opened again')
+
             # The page's files: each one the image holds has an open address, and kept are only style, script, font and picture.
             files = run('docker', 'exec', login, 'sh', '-c', 'cd /web/dist && find . -type f').stdout.split('\n')
             files = ['/static/dist/' + f[2:] for f in files if f]

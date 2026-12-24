@@ -185,11 +185,12 @@
 			@pages expression `
 				({http.request.method} in ['GET', 'HEAD'] && {http.request.orig_uri}.matches('^(/account|/account/developers|/account/remove-all|/account/tokens/new|/account/tokens/[A-Za-z0-9_-]{1,64}|/account/apps/new|/account/apps/[A-Za-z0-9_-]{1,64}(/change)?|/oauth/authorize)([?][!$-~]*)?$')) ||
 				({http.request.method} == 'GET' && {http.request.orig_uri}.matches('^/account/(sign-in|callback)([?][!$-~]*)?$')) ||
-				({http.request.method} == 'POST' && {http.request.orig_uri}.matches('^(/account/sign-out|/account/remove-all|/account/tokens|/account/tokens/[A-Za-z0-9_-]{1,64}/remove|/account/apps|/account/apps/[A-Za-z0-9_-]{1,64}(/remove)?|/oauth/authorize)([?][!$-~]*)?$'))`
+				({http.request.method} == 'POST' && {http.request.orig_uri}.matches('^(/account/sign-out|/account/remove-all|/account/tokens|/account/tokens/[A-Za-z0-9_-]{1,64}/remove|/account/phones/[A-Za-z0-9_-]{1,64}/remove|/account/apps|/account/apps/[A-Za-z0-9_-]{1,64}(/remove)?|/oauth/authorize)([?][!$-~]*)?$'))`
 			@sync expression `
 				({http.request.method} in ['GET', 'HEAD'] && {http.request.orig_uri}.matches('^/[.]well-known/alkion-sync([?][!$-~]*)?$')) ||
 				({http.request.method} == 'GET' && {http.request.orig_uri}.matches('^/alkion-sync/v1/(session|feed|listing)([?][!$-~]*)?$')) ||
 				({http.request.method} == 'POST' && {http.request.orig_uri}.matches('^/alkion-sync/v1/(fetch|push)([?][!$-~]*)?$'))`
+			@sync_sign_in expression `{http.request.method} == 'POST' && {http.request.orig_uri}.matches('^/alkion-sync/sign-in/(token|revoke)([?][!$-~]*)?$')`
 			@data expression `
 				({http.request.method} in ['GET', 'HEAD'] && {http.request.orig_uri}.matches('^(/healthz|/openapi[.]json)([?][!$-~]*)?$')) ||
 				({http.request.method} in ['GET', 'HEAD', 'OPTIONS'] && {http.request.orig_uri}.matches('^(/v1/me|/v1/me/changes|/v1/me/(exercises|splits|workouts|bodyweight|goals|settings)(/[A-Za-z0-9._~-]{1,64})?|/[.]well-known/oauth-(authorization-server|protected-resource))([?][!$-~]*)?$') && !{http.request.orig_uri}.matches('^[^?]*/[.][.]?([?]|$)')) ||
@@ -216,6 +217,16 @@
 				import no-copy
 				request_body {
 					max_size 2MiB
+				}
+				reverse_proxy http://api:8095 {
+					import to-service hub.{$PUBLIC_DOMAIN}
+				}
+			}
+			# The app's own sign-in: a code or a token in a form, never more than this.
+			handle @sync_sign_in {
+				import no-copy
+				request_body {
+					max_size 8KiB
 				}
 				reverse_proxy http://api:8095 {
 					import to-service hub.{$PUBLIC_DOMAIN}
@@ -264,7 +275,10 @@
 				@static_files expression `{http.request.method} == 'GET' && {http.request.orig_uri}.matches('^/static/dist/([A-Za-z0-9_@-][A-Za-z0-9._@-]*/)*[A-Za-z0-9_@-][A-Za-z0-9._@-]*[.](css|js|mjs|woff|woff2|ttf|otf|png|jpg|jpeg|gif|svg|webp|avif|ico)([?][A-Za-z0-9=&._-]*)?$')`
 				@signin expression `
 					({http.request.method} == 'GET' && {http.request.orig_uri}.matches('^(/application/o/authorize/|/application/o/alkion-lan/[.]well-known/openid-configuration|/if/flow/animus-lan-normal/|/api/v3/flows/executor/animus-lan-normal/|/flows/-/cancel/)([?][!$-~]*)?$')) ||
-					({http.request.method} == 'POST' && {http.request.orig_uri}.matches('^(/application/o/token/|/api/v3/flows/executor/animus-lan-normal/)([?][!$-~]*)?$'))`
+					({http.request.method} == 'POST' && {http.request.orig_uri}.matches('^/api/v3/flows/executor/animus-lan-normal/([?][!$-~]*)?$'))`
+				# Where a code becomes a token of the login. A setting of its own: any
+				# word but "open" closes it here. The server asks on the inside way.
+				@login_token expression `'{$LOGIN_TOKEN_ADDRESS}' == 'open' && {http.request.method} == 'POST' && {http.request.orig_uri}.matches('^/application/o/token/([?][!$-~]*)?$')`
 
 				import drop-visitor-headers
 				request_body {
@@ -283,6 +297,12 @@
 					}
 				}
 				handle @signin {
+					import no-copy-no-rewrite
+					reverse_proxy http://auth-inside:9000 {
+						import to-service auth.{$PUBLIC_DOMAIN}
+					}
+				}
+				handle @login_token {
 					import no-copy-no-rewrite
 					reverse_proxy http://auth-inside:9000 {
 						import to-service auth.{$PUBLIC_DOMAIN}
