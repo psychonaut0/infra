@@ -699,7 +699,16 @@ login's setup is applied once by hand, and the drift check shows the result.
 and client. Otherwise the server doesn't start; `check-config.py` says so before. It also needs
 a server image that knows the setting: an older one ignores it and stays with `oidc`.
 
-**To switch it on:** write `ALKION_SYNC_SIGN_IN=oidc_code` into `.env`, then
+**To switch it on, the gate comes first.** It must let the server's two new addresses through, or
+no phone can sign in. This must say 1; if not, [install the gate's files](#install-or-change):
+
+```sh
+grep -c 'alkion-sync/sign-in' /usr/local/lib/animus-door/Caddyfile
+```
+
+The files alone change nothing: `door.py open` must have run since they were installed.
+
+Then write `ALKION_SYNC_SIGN_IN=oidc_code` into `.env`, and
 
 ```sh
 python3 check-config.py --inspect-image   # one line that ends with "the app's sign-in: oidc_code"
@@ -707,8 +716,12 @@ systemctl stop animus-stack.service
 systemctl start animus-stack.service
 ```
 
-If the check refuses, nothing has changed yet. Every phone then asks once for a new sign-in and
-needs an Alkion that knows this way. What it recorded stays on it.
+If the check refuses, don't stop anything, and **take the line out of `.env` again at once**.
+The running server hasn't changed, but the next restart, also one after a power cut, would read
+the line, and the server might not start.
+
+Once it is on, every phone asks once for a new sign-in and needs an Alkion that knows this way.
+What it recorded stays on it.
 
 **To switch it back:** the same with `oidc`, or without the line, and sign in again.
 **First** look whether [the login's token address](#the-logins-token-address) was closed since. If

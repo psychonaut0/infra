@@ -293,6 +293,16 @@ Do this for each of them, until it says `LOCKED OUT`:
 ops/lock-person PERSON
 ```
 
+For two kinds of people it can't say that, and the door may open all the same:
+
+- **No account at the server in this copy.** The first half says `done`, the second fails every
+  time, and the last line is `NOT FINISHED. No new sign-in …`. That is enough here: step 5 has
+  ended everything the server had given, so only the login counted.
+- **Not in this copy at all:** `NOBODY HAS THIS NAME`, with the name spelled right. They can't
+  sign in, so nothing is left to do.
+
+After any other last line the door stays closed.
+
 Then:
 
 ```sh
