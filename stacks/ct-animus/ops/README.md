@@ -560,8 +560,12 @@ later, or begin again. `PERSON` is the name they sign in with, in quotes if it h
    docker exec -e WHO=PERSON ct-animus-auth-worker-1 ak shell -c "import os; from authentik.stages.authenticator_totp.models import TOTPDevice; who = User.objects.filter(username=os.environ[\"WHO\"], is_active=False).first(); ready = who is not None and TOTPDevice.objects.filter(user=who, confirmed=True).exists(); [setattr(who, \"is_active\", True), who.save(update_fields=[\"is_active\"])] if ready else None; print(\"switched on\" if ready else \"nothing changed: nobody with this name is switched off, or they have no code app\")" 2>&1 | grep -v '^{'
    ```
 
+If step 3 or 4 shows nothing at all, it failed: see with `docker ps` that the login's database and
+worker run, then do the step again.
+
 They then sign in on the usual page, with the new password and a code from the new app, and on
-each phone too. What was ended stays ended: sessions, phones, API tokens and connected apps.
+each phone too. What was ended stays ended: sessions, phones, API tokens and connected apps. If the
+page refuses the code, the key was typed wrong: begin again at step 1.
 
 If their account was never in other hands, step 4 alone is enough: password and code app are the
 old ones. Activate on Authentik's admin pages does the same, but doesn't look for a code app.
