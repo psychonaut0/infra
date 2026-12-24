@@ -682,8 +682,8 @@ def main():
     options = parser.parse_args()
     if options.closed_file:
         more = [line.strip().replace('{UUID}', UUID) for line in options.closed_file.read_text().splitlines() if line.strip() and not line.startswith('#')]
-        if not more or not all(line.startswith('/') for line in more):
-            parser.error('--closed-file needs addresses that begin with /')
+        if not more or not all(re.fullmatch(r'/\S*', line) for line in more):
+            parser.error('--closed-file needs one address per line, beginning with / and without spaces')
         CLOSED_HUB.extend(more)
         print(f'{len(more)} more closed addresses from {options.closed_file.name}')
     with tempfile.TemporaryDirectory(prefix='animus-gate-') as folder:
